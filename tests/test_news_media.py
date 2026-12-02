@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 
 import news_media
+import live_news
 
 
 def test_meta_image_reads_only_representative_tags():
@@ -26,6 +27,27 @@ def test_outlet_image_is_cached_per_domain(tmp_path):
     assert calls == ["https://www.ytn.co.kr/"]
     assert news_media.cached_outlet_image("https://www.ytn.co.kr/_ln/3", path) == "https://www.ytn.co.kr/og.png"
     assert news_media.cached_outlet_image("https://other.example/a", path) == ""
+
+
+def test_google_news_link_does_not_use_google_artwork(tmp_path, monkeypatch):
+    url = "https://news.google.com/rss/articles/x"
+    path = tmp_path / "outlets.json"
+    path.write_text(json.dumps({"news.google.com": {"image": "https://news.google.com/default.png"}}), encoding="utf-8")
+    assert news_media.cached_outlet_image(url, path) == ""
+    assert news_media.outlet_image(url, path, fetcher=lambda _: (_ for _ in ()).throw(AssertionError())) == ""
+
+    monkeypatch.setattr(news_media, "ARTICLE_IMAGES", tmp_path / "articles.json")
+    monkeypatch.setattr(news_media, "OUTLET_IMAGES", path)
+    row = dict(_row(0), url=url)
+    result = news_media.refresh([row], fetcher=lambda _: (_ for _ in ()).throw(AssertionError()),
+                                outlet_fetcher=lambda _: (_ for _ in ()).throw(AssertionError()), publish=lambda _: None)
+    assert result == {"articles_checked": 0, "found": 0, "republished": 0}
+    assert row["image_url"] == row["source_image"] == ""
+
+    event = {"source": "bleepingcomputer", "url": url, "id": url, "title": "Security update",
+             "fetched_at": "2026-11-19T13:08:08Z", "image_url": "https://news.google.com/default.png"}
+    card = live_news.public_article(event)
+    assert card["image_url"] == card["source_image"] == ""
 
 
 def _row(n, image=""):
