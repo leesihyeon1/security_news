@@ -101,6 +101,10 @@ def _host(url):
     return (urlsplit(url or "").hostname or "").lower()
 
 
+def is_google_news_url(url):
+    return _host(url) == "news.google.com"
+
+
 def _read(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -115,6 +119,8 @@ def _write(path, data):
 
 def cached_outlet_image(url, path=None):
     """네트워크 없이 저장된 언론사 대표 이미지만 돌려준다(카드를 만들 때 쓴다)."""
+    if is_google_news_url(url):
+        return ""
     path = path or OUTLET_IMAGES
     try:
         mtime = os.path.getmtime(path)
@@ -130,7 +136,7 @@ def outlet_image(url, path=None, fetcher=outlet_page_image, now=None):
     # 기본 경로는 호출 때 읽는다 — 정의 때 묶으면 테스트가 경로를 바꿔도 실제 파일에 썼다.
     path = path or OUTLET_IMAGES
     host = _host(url)
-    if not host:
+    if not host or is_google_news_url(url):
         return ""
     data = _read(path)
     now = now or datetime.now(timezone.utc)
@@ -155,7 +161,8 @@ def refresh(rows=None, articles=ARTICLES_PER_RUN, outlets=OUTLETS_PER_RUN, budge
     deadline = clock() + budget
     rows = live_news.from_events_file() if rows is None else rows
     images = _read(ARTICLE_IMAGES)
-    pending = [row for row in rows if not row["image_url"] and row["url"] not in images][:articles]
+    pending = [row for row in rows if not row["image_url"] and row["url"] not in images
+               and not is_google_news_url(row["url"])][:articles]
     changed = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         for row, image in zip(pending, pool.map(fetcher, [row["url"] for row in pending])):
@@ -167,7 +174,8 @@ def refresh(rows=None, articles=ARTICLES_PER_RUN, outlets=OUTLETS_PER_RUN, budge
     _write(ARTICLE_IMAGES, {url: image for url, image in images.items() if url in allowed})
     hosts = []
     for row in rows:
-        if not row["image_url"] and _host(row["url"]) not in hosts:
+        if (not row["image_url"] and not is_google_news_url(row["url"])
+                and _host(row["url"]) not in hosts):
             hosts.append(_host(row["url"]))
     known = _read(OUTLET_IMAGES)
     for host in [host for host in hosts if host and host not in known][:outlets]:

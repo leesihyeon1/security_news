@@ -89,7 +89,9 @@ def public_article(event):
             datetime.fromisoformat(collected.replace("Z", "+00:00")) + timedelta(hours=6)):
         published = ""
     import news_media
-    image = public_url(event.get("image_url"))
+    # Old BleepingComputer events may contain Google News' generic image.
+    image = ("" if source == "bleepingcomputer" and news_media.is_google_news_url(url)
+             else public_url(event.get("image_url")))
     return {
         "ref": common_utils.event_ref(event.get("id") or url),
         "title": title[:500],
@@ -119,6 +121,7 @@ def latest_articles(events, limit=MAX_ITEMS):
 
 def from_events_file(path=None, limit=MAX_ITEMS):
     import common_utils
+    import news_media
 
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=RETENTION_SECONDS)
     events = []
@@ -137,7 +140,7 @@ def from_events_file(path=None, limit=MAX_ITEMS):
     except (OSError, ValueError):
         images = {}
     for row in rows:
-        if not row["image_url"]:
+        if not row["image_url"] and not news_media.is_google_news_url(row["url"]):
             row["image_url"] = public_url(images.get(row["url"]))
             if row["image_url"]:
                 row["source_image"] = ""
@@ -173,7 +176,10 @@ def backfill_images(rows, limit):
         except Exception:
             return row["url"], ""
 
-    candidates = [row for row in rows if not row["image_url"]][:max(0, min(limit, 60))]
+    import news_media
+
+    candidates = [row for row in rows if not row["image_url"]
+                  and not news_media.is_google_news_url(row["url"])][:max(0, min(limit, 60))]
     with ThreadPoolExecutor(max_workers=4) as pool:
         for url, image in pool.map(fetch_image, candidates):
             if image:
@@ -182,7 +188,8 @@ def backfill_images(rows, limit):
     images = {url: image for url, image in images.items() if url in allowed}
     path.write_text(json.dumps(images, ensure_ascii=False), encoding="utf-8")
     for row in rows:
-        row["image_url"] = row["image_url"] or images.get(row["url"], "")
+        if not news_media.is_google_news_url(row["url"]):
+            row["image_url"] = row["image_url"] or images.get(row["url"], "")
     return rows
 
 
