@@ -158,8 +158,11 @@ def fetch_feed_items(feed):
                 "summary_html": item_text(item, "description"),
                 "content_html": item_text(item, "encoded"),
                 "pub_date": item_text(item, "pubDate"),
-                "image_url": article_image(item, link or guid) or article_image(
-                    item_text(item, "encoded") or item_text(item, "description"), link or guid),
+                # Google News RSS images can be its generic sharing artwork, not the
+                # BleepingComputer article photo. Let the dashboard use category art.
+                "image_url": "" if feed["name"] == "bleepingcomputer" else (
+                    article_image(item, link or guid) or article_image(
+                        item_text(item, "encoded") or item_text(item, "description"), link or guid)),
             }
         )
     if items:

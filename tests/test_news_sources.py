@@ -34,6 +34,7 @@ def test_rce_research_and_vendor_sources_are_registered():
 def test_aggregator_title_suffix_is_removed(monkeypatch):
     xml = ("<rss><channel><item><title>Drupal patches critical RCE flaw - BleepingComputer</title>"
            "<link>https://news.google.com/rss/articles/x</link><pubDate>Thu, 19 Nov 2026 13:08:08 GMT</pubDate>"
+           '<description>&lt;img src="https://news.google.com/default.png"&gt;</description>'
            "</item></channel></rss>").encode()
 
     class Response:
@@ -45,3 +46,4 @@ def test_aggregator_title_suffix_is_removed(monkeypatch):
     monkeypatch.setattr(rss_collector.requests, "get", lambda *a, **k: Response())
     items = rss_collector.fetch_feed_items(FEEDS["bleepingcomputer"])
     assert items[0]["title"] == "Drupal patches critical RCE flaw"
+    assert items[0]["image_url"] == ""
