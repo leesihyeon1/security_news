@@ -889,6 +889,11 @@ def main():
             cve_breaking.refresh()
         except Exception as error:
             print("[-] 취약점 속보 갱신 건너뜀: {}".format(type(error).__name__))
+        # IOC 탭도 수집 회차마다 갱신한다(내용이 바뀐 회차에만 Redis에 쓴다).
+        try:
+            ioc_feed.refresh_live()
+        except Exception as error:
+            print("[-] 실시간 IOC 피드 갱신 건너뜀: {}".format(type(error).__name__))
 
     if args.dry_run or not results:
         return
