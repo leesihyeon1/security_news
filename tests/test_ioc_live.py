@@ -99,9 +99,12 @@ def test_public_feed_keeps_only_clear_indicators():
                  {"type": "domain", "value": "c2-server.org", "role": "c2"},           # 공격 역할: 싣는다
                  {"type": "domain", "value": "gitlab.com", "role": "unknown", "explicit": True},
                  {"type": "domain", "value": "u1.ct.sendgrid.net", "role": "c2"},
+                 {"type": "domain", "value": "api.github.com", "role": "c2"},
+                 {"type": "domain", "value": "evil-bucket.s3.amazonaws.com", "role": "distribution"},
              ]}
     rows = ioc_feed.build([event], [], [], [], NOW)["items"]
-    assert sorted(row["value"] for row in rows) == ["c2-server.org", "f" * 64, "written-as-ioc.net"]
+    assert sorted(row["value"] for row in rows) == ["c2-server.org", "evil-bucket.s3.amazonaws.com", "f" * 64,
+                                                     "written-as-ioc.net"]
 
 
 def test_article_iocs_mark_values_written_in_ioc_notation():

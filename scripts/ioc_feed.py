@@ -40,9 +40,17 @@ SHARED_PLATFORM_DOMAINS = {
 TRACKING_DOMAINS = ("sendgrid.net", "list-manage.com", "mcusercontent.com", "mailchimp.com", "hubspotlinks.com")
 
 
+# 하위 도메인까지 모두 플랫폼 자체가 운영하는 곳(api.github.com 등). 사용자가 만드는 하위 도메인
+# (버킷.s3.amazonaws.com, 이름.b-cdn.net, 이름.github.io)은 공격자 것일 수 있어 여기 넣지 않는다.
+FIRST_PARTY_DOMAINS = ("github.com", "gitlab.com", "bitbucket.org", "google.com", "googleapis.com",
+                       "microsoft.com", "apple.com", "cloudflare.com", "live.com", "telegram.org",
+                       "discord.com", "discordapp.com", "dropbox.com")
+
+
 def _shared_domain(value):
     value = value.lower()
-    return value in SHARED_PLATFORM_DOMAINS or any(value == d or value.endswith("." + d) for d in TRACKING_DOMAINS)
+    return (value in SHARED_PLATFORM_DOMAINS
+            or any(value == d or value.endswith("." + d) for d in TRACKING_DOMAINS + FIRST_PARTY_DOMAINS))
 
 
 def _explicit_values(text):
