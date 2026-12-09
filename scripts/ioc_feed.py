@@ -1,5 +1,7 @@
 """Build one rolling public IOC snapshot from article, insight, and image evidence."""
 
+import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -19,6 +21,23 @@ HASH_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64}
 ATTACK_ROLES = source_evidence.ATTACK_ROLES
 MAX_PER_DAY = 250
 MAX_SOURCES = 8
+
+# 수집 회차마다(5분) 갱신하는 실시간 IOC 피드. 대시보드 저장소에 커밋하면 회차마다 Vercel
+# 배포가 생기므로, 최신 기사·속보처럼 Redis 키 하나에 두고 /api/ioc가 읽는다.
+# Redis는 무료 플랜(용량 30MB, 가득 차면 쓰기 거부 — noeviction)이라 아래를 지킨다.
+#   · 내용이 바뀐 회차에만 쓴다(항목 요약값 비교) — 하루 쓰기 수십 회 이내.
+#   · gzip으로 압축해 저장한다(실측 219KB → 약 40KB). API도 압축본을 그대로 보낸다.
+#   · 압축본이 MAX_REDIS_BYTES를 넘거나, 쓰고 나서 메모리가 REDIS_MEMORY_CEILING을 넘을 것 같으면
+#     쓰지 않는다 — 심층분석 큐·인사이트 저장이 막히는 것을 막는다.
+#   · 회차마다 인사이트 목록(insights:list, 약 10MB)을 읽지 않는다. 인사이트 IOC는 하루 한 번
+#     전체 발행(publish) 때 읽고, 회차 갱신은 직전 결과(previous)로 이어 간다.
+REDIS_KEY = "ioc:feed"
+REDIS_TTL_SECONDS = 3 * 86400   # 수집이 멈추면 키가 사라지고 화면은 하루 한 번 발행된 정적 파일을 쓴다
+MAX_REDIS_BYTES = 1_000_000
+REDIS_MEMORY_CEILING = 25 * 1024 * 1024
+LIVE_STATE = common_utils.STATE_DIR / "ioc-feed-live.json"
+# 이벤트 로그는 수집 순서로 쌓이지만 경계 근처는 순서가 조금 섞일 수 있어 하루 여유를 둔다.
+READ_MARGIN = timedelta(days=1)
 
 
 def timestamp(value):
@@ -81,15 +100,18 @@ def article_iocs(text, url):
 
 
 def records(events_path, oldest):
-    with Path(events_path).open(encoding="utf-8") as file:
-        for line in file:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            stamp = timestamp(row.get("fetched_at"))
-            if stamp and stamp >= oldest and (row.get("iocs") or row.get("ioc_article") or row.get("ioc_images")):
-                yield row
+    """보존 기간 안의 IOC가 있는 이벤트. 로그(180MB 넘음)를 끝에서부터 읽고 기간 밖에서 멈춘다 —
+    5분마다 처음부터 읽으면 회차마다 수십만 줄을 해석하게 된다."""
+    for line in common_utils.iter_lines_reverse(Path(events_path)):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        stamp = timestamp(row.get("fetched_at"))
+        if stamp and stamp < oldest - READ_MARGIN:
+            break
+        if stamp and stamp >= oldest and (row.get("iocs") or row.get("ioc_article") or row.get("ioc_images")):
+            yield row
 
 
 def redis_insights():
@@ -199,4 +221,102 @@ def publish(data_dir, events_path=None, insights=None, now=None):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     tmp.replace(path)
+    # 하루 한 번 전체 발행(인사이트 포함)은 실시간 피드의 기준점이기도 하다.
+    try:
+        _publish_live(payload, now)
+    except Exception as error:
+        print("[!] 실시간 IOC 피드 갱신 보류: {}".format(type(error).__name__))
     return payload
+
+
+def _digest(payload):
+    return hashlib.sha256(json.dumps(payload.get("items", []), ensure_ascii=False,
+                                     sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _load_live_state(path=None):
+    try:
+        state = json.loads(Path(path or LIVE_STATE).read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_live_state(state, path=None):
+    path = Path(path or LIVE_STATE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _redis_client():
+    url = os.environ.get("REDIS_URL", "")
+    if not url:
+        return None
+    import redis
+    return redis.from_url(url, decode_responses=False, socket_connect_timeout=3, socket_timeout=5,
+                          retry_on_timeout=False)
+
+
+def push_redis(payload, client=None):
+    """압축한 피드를 Redis에 쓴다. 용량 보호 조건에 걸리면 쓰지 않고 False."""
+    body = gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6)
+    if len(body) > MAX_REDIS_BYTES:
+        print("[!] 실시간 IOC 피드가 {}바이트라 Redis에 쓰지 않습니다(상한 {})".format(len(body), MAX_REDIS_BYTES))
+        return False
+    owned = client is None
+    client = client or _redis_client()
+    if client is None:
+        return False
+    try:
+        used = int((client.info("memory") or {}).get("used_memory") or 0)
+        current = client.memory_usage(REDIS_KEY) or 0
+        if used - current + len(body) > REDIS_MEMORY_CEILING:
+            print("[!] Redis 사용량 {:.1f}MB — 상한 보호로 실시간 IOC 피드를 쓰지 않습니다".format(used / 1048576))
+            return False
+        client.set(REDIS_KEY, body, ex=REDIS_TTL_SECONDS)
+        return True
+    finally:
+        if owned:
+            client.close()
+
+
+def _publish_live(payload, now, client=None, state_path=None):
+    payload = dict(payload, updated_at=now.astimezone(timezone.utc).isoformat(timespec="seconds"))
+    state = _load_live_state(state_path)
+    digest = _digest(payload)
+    state["items"] = payload.get("items", [])
+    if digest == state.get("digest"):
+        _save_live_state(state, state_path)
+        return "unchanged"
+    published = push_redis(payload, client=client)
+    if published:
+        state["digest"] = digest
+        state["published_at"] = payload["updated_at"]
+    _save_live_state(state, state_path)
+    return "published" if published else "skipped"
+
+
+def refresh_live(events_path=None, now=None, client=None, state_path=None, previous_path=None):
+    """수집 회차마다 부르는 가벼운 갱신. 인사이트 목록은 읽지 않고 직전 결과에 새 기사 IOC를 더한다."""
+    from ioc_image_ocr import image_indicators
+
+    now = now or datetime.now(timezone.utc)
+    local_day = now.astimezone(KST).date() - timedelta(days=DAYS - 1)
+    oldest = datetime.combine(local_day, datetime.min.time(), tzinfo=KST)
+    previous = _load_live_state(state_path).get("items")
+    if previous is None:
+        # 처음 한 번은 하루 한 번 발행된 정적 파일을 기준으로 삼는다(인사이트 IOC 포함).
+        repo = os.environ.get("WEB_DASHBOARD_REPO_PATH", "")
+        fallback = Path(previous_path) if previous_path else (Path(repo) / "dashboard" / "data" / FILENAME if repo else None)
+        try:
+            previous = json.loads(fallback.read_text(encoding="utf-8")).get("items", []) if fallback else []
+        except (OSError, ValueError, AttributeError):
+            previous = []
+    events = list(records(events_path or common_utils.DATA_DIR / "events.jsonl", oldest))
+    payload = build(events, [], image_indicators(events, now), previous, now)
+    result = _publish_live(payload, now, client=client, state_path=state_path)
+    print("[*] 실시간 IOC 피드: {}건 ({})".format(len(payload["items"]), {
+        "unchanged": "변경 없음", "published": "Redis 갱신", "skipped": "게시 안 함"}[result]))
+    return result
