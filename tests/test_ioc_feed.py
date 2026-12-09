@@ -8,7 +8,7 @@ import ioc_image_ocr
 
 NOW = datetime(2026, 12, 10, 10, tzinfo=timezone.utc)
 URL = "https://research.samplevendor.com/report?id=42&token=private"
-HASH = {"type": "sha256", "value": "a" * 64}
+HASH = {"type": "sha256", "value": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
 
 
 def test_korean_collection_day_and_same_day_evidence_merge():
@@ -19,7 +19,9 @@ def test_korean_collection_day_and_same_day_evidence_merge():
     insights = [{"analyzed_at": "2026-12-09T16:00:00Z", "url": URL, "title": "Report", "iocs": [HASH]}]
     image_results = [(events[1], [HASH])]
     rows = ioc_feed.build(events, insights, image_results, now=NOW)["items"]
-    assert [row["date"] for row in rows] == ["2026-12-10", "2026-12-09"]
+    # 지표 하나당 한 줄. 확인된 날짜(KST)를 모두 남기고, 마지막 날짜가 date다.
+    assert len(rows) == 1
+    assert rows[0]["dates"] == ["2026-12-10", "2026-12-09"] and rows[0]["date"] == "2026-12-10"
     assert {source["kind"] for source in rows[0]["sources"]} == {"article", "insight", "image"}
     assert {source["url"] for source in rows[0]["sources"]} == {"https://research.samplevendor.com/report?id=42"}
     assert rows[0]["status"] == "candidate"
