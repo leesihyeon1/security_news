@@ -34,6 +34,8 @@ from bs4 import BeautifulSoup
 
 import common_utils
 import feed_health
+import ioc_feed
+import ioc_image_ocr
 from live_news import article_image
 
 # Windows 콘솔(cp949)에서 기사 제목의 특수문자(— 등) 출력이 죽지 않도록 UTF-8로 강제
@@ -288,9 +290,11 @@ def fetch_article_body(feed, url, article=None):
     # select_one으로 첫 조각만 가져오면 본문이 잘려버리므로 매칭되는 조각을 전부 합친다.
     containers = soup.select(feed["body_selector"]) if feed.get("body_selector") else []
     if not containers:
-        article = soup.find("article")
-        containers = [article] if article is not None else []
+        article_node = soup.find("article")
+        containers = [article_node] if article_node is not None else []
     if containers:
+        if article is not None:
+            article["ioc_images"] = ioc_image_ocr.article_images(containers, url)
         text = " ".join(container.get_text(" ", strip=True) for container in containers)
         return common_utils.clean_text(text)[:BODY_MAX_CHARS]
 
@@ -556,6 +560,7 @@ def collect_feed(feed, dry_run=False, enrich_enabled=True, limit=None):
         article["published_at"] = parse_rss_datetime(article["pub_date"])
         article["cves"] = common_utils.extract_cves(article["title"], article["body"])
         article["iocs"] = common_utils.extract_iocs(article["body"])
+        article["ioc_article"] = ioc_feed.article_iocs(article["body"], article["link"])
         article["attack_techniques"] = common_utils.extract_attack_techniques(article["title"], article["body"])
 
     epss_scores = common_utils.fetch_epss_scores(
@@ -784,6 +789,10 @@ def finalize_feed(result, email_sent):
                 remediation=enrichment.get("patch_info") or "",
             )
         )
+    for event, article in zip(events, new_articles):
+        event["ioc_article"] = article["ioc_article"]
+        if article.get("ioc_images"):
+            event["ioc_images"] = article["ioc_images"]
     common_utils.append_events(events)
 
     # 알림 대상이 있었는데 메일/슬랙이 둘 다 실패하면, 이벤트는 이미 위에서 적재했으니
