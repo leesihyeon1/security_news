@@ -47,6 +47,58 @@ FIRST_PARTY_DOMAINS = ("github.com", "gitlab.com", "bitbucket.org", "google.com"
                        "discord.com", "discordapp.com", "dropbox.com")
 
 
+# 알려진 무해 값 — 기사 IOC 표에 섞여 들어와도 지표가 아니다(실측 2026-12-10: 빈 비밀번호 LM 해시,
+# 0으로 채운 값이 실렸다).
+BENIGN_HASHES = {
+    "d41d8cd98f00b204e9800998ecf8427e",                                   # 빈 파일 MD5
+    "da39a3ee5e6b4b0d3255bfef95601890afd80709",                           # 빈 파일 SHA-1
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",   # 빈 파일 SHA-256
+    "aad3b435b51404eeaad3b435b51404ee",                                   # 빈 비밀번호 LM
+    "31d6cfe0d16ae931b73c59d7e0c089c0",                                   # 빈 비밀번호 NTLM
+}
+# 사칭 대상이 되는 대형 서비스 — 기사가 IOC 표기로 적어도 그 서비스 도메인 자체는 지표가 아니다.
+WELL_KNOWN_DOMAINS = ("claude.com", "claude.ai", "anthropic.com", "openai.com", "chatgpt.com", "amazon.com",
+                      "paypal.com", "adobe.com", "zoom.us", "slack.com", "notion.so", "facebook.com",
+                      "instagram.com", "whatsapp.com", "youtube.com", "x.com", "twitter.com", "linkedin.com",
+                      "wordpress.org", "wordpress.com", "naver.com", "kakao.com", "daum.net")
+# 악성코드가 자주 쓰지만 막으면 정상 업무가 끊기는 서비스. 빼지 않고 "차단 금지·탐지용"으로 표시한다.
+NO_BLOCK_DOMAINS = ("ipify.org", "ifconfig.me", "ipinfo.io", "icanhazip.com", "ip-api.com", "ipwho.is",
+                    "wtfismyip.com", "myexternalip.com", "api.myip.com", "checkip.amazonaws.com",
+                    "api.telegram.org", "steamcommunity.com", "ipapi.co", "freegeoip.app")
+
+
+def _benign_hash(kind, value):
+    # 같은 글자만 반복된 값(0000…, ffff…)은 해시 자리를 채운 값이다.
+    return kind in HASH_LENGTHS and (value in BENIGN_HASHES or len(set(value)) <= 2)
+
+
+def _under(value, domains):
+    return any(value == d or value.endswith("." + d) for d in domains)
+
+
+def _no_block(kind, value):
+    host = urlsplit(value).hostname if kind == "url" else value
+    return bool(host) and _under(host.lower(), NO_BLOCK_DOMAINS)
+
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+-]{1,39}$")
+
+
+def _names(values, limit=3):
+    """맥락에 붙일 이름: 파일명·설명문·미확인 표시는 뺀다(인사이트 목록에 섞여 있다)."""
+    out = []
+    raw = values if isinstance(values, (list, tuple)) else re.split(r"\s*,\s*", str(values or ""))
+    for value in raw:
+        name = str(value or "").strip()
+        if (not NAME_RE.fullmatch(name) or re.search(r"\.(exe|dll|js|ps1|bat|zip|bin|sh)$", name, re.I)
+                or name.lower() in {"unknown", "n/a", "none"} or name in out):
+            continue
+        out.append(name)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _shared_domain(value):
     value = value.lower()
     return (value in SHARED_PLATFORM_DOMAINS
@@ -183,38 +235,56 @@ def redis_insights():
 
 
 def build(events, insights, image_results=(), previous=(), now=None):
+    """지표 하나당 한 줄. 처음·마지막 확인 시각, 확인된 날짜들, 보도 수, 맥락(악성코드·그룹·역할).
+
+    예전에는 (날짜, 지표)마다 한 줄이라 같은 값이 여러 날짜에 반복됐다(실측: 고유 471개가 524줄).
+    """
     now = now or datetime.now(timezone.utc)
     first_day = now.astimezone(KST).date() - timedelta(days=DAYS - 1)
     rows = {}
 
-    def add(item, stamp, evidence, confirmed=False, explicit=False):
+    def add(item, stamp, evidence, confirmed=False, explicit=False, context=None, dates=()):
         normalized = indicator(item)
         url = source_url(evidence.get("url"))
         if not normalized or not stamp or stamp.astimezone(KST).date() < first_day or stamp > now or not url:
             return
         kind, value = normalized
+        if _benign_hash(kind, value):
+            return
         # 분명한 지표만: 네트워크 지표는 공격 역할이 밝혀졌거나 IOC 표기로 적힌 것만 받는다.
         if kind in NETWORK_KINDS and not (confirmed and evidence.get("kind") != "image") and not explicit:
             return
-        if kind == "domain" and _shared_domain(value):
+        if kind == "domain" and (_shared_domain(value) or _under(value, WELL_KNOWN_DOMAINS)):
             return
         if kind in ("domain", "url"):
             # Publisher links and domain references do not become indicators.
             keep, _ = source_evidence.filter_iocs([{"type": kind, "value": value}], [url])
             if not keep:
                 return
-        day = stamp.astimezone(KST).date().isoformat()
-        key = (day, kind, value)
         iso = stamp.isoformat(timespec="seconds")
-        row = rows.setdefault(key, {"date": day, "type": kind, "value": value,
-                                    "first_collected_at": iso, "last_collected_at": iso,
-                                    "status": "candidate", "sources": []})
+        row = rows.setdefault((kind, value), {"type": kind, "value": value,
+                                              "first_collected_at": iso, "last_collected_at": iso,
+                                              "status": "candidate", "dates": [], "malware": [], "actors": [],
+                                              "roles": [], "sources": []})
         row["first_collected_at"] = min(iso, row["first_collected_at"])
         row["last_collected_at"] = max(iso, row["last_collected_at"])
+        for day in [stamp.astimezone(KST).date().isoformat(), *dates]:
+            if day >= first_day.isoformat() and day not in row["dates"]:
+                row["dates"].append(day)
         if confirmed and evidence.get("kind") != "image":
             row["status"] = "reported"
         if explicit:
             row["explicit"] = True
+        if _no_block(kind, value):
+            row["no_block"] = True
+        context = context or {}
+        for field in ("malware", "actors"):
+            for name in _names(context.get(field) or []):
+                if name not in row[field] and len(row[field]) < 3:
+                    row[field].append(name)
+        for role in context.get("roles") or []:
+            if role in ATTACK_ROLES and role not in row["roles"]:
+                row["roles"].append(role)
         title = str(evidence.get("title") or "")[:250]
         evidence = {"kind": evidence["kind"], "url": url, "title": title}
         if evidence not in row["sources"] and len(row["sources"]) < MAX_SOURCES:
@@ -223,15 +293,19 @@ def build(events, insights, image_results=(), previous=(), now=None):
     for row in previous:
         if not isinstance(row, dict):
             continue
+        context = {"malware": row.get("malware") or [], "actors": row.get("actors") or [],
+                   "roles": row.get("roles") or []}
+        dates = [d for d in (row.get("dates") or [row.get("date")]) if isinstance(d, str)]
         for evidence in row.get("sources", []):
             if evidence.get("kind") not in {"article", "insight", "image"}:
                 continue
             for field in ("first_collected_at", "last_collected_at"):
                 add(row, timestamp(row.get(field)), evidence, row.get("status") == "reported",
-                    row.get("explicit") is True)
+                    row.get("explicit") is True, context, dates)
     for event in events:
         evidence = {"kind": "article", "url": event.get("url"), "title": event.get("title")}
         stamp = timestamp(event.get("fetched_at"))
+        context = {"malware": _names(event.get("malware_family")), "actors": _names(event.get("threat_actor"))}
         items = event.get("ioc_article", event.get("iocs")) or []
         for item in items:
             if not isinstance(item, dict) or item.get("role") in source_evidence.CONTEXT_ROLES:
@@ -242,27 +316,33 @@ def build(events, insights, image_results=(), previous=(), now=None):
                 continue
             # 예전 로그의 iocs는 IOC 표기로 적힌 도메인·URL만 뽑은 것이다(common_utils.extract_iocs).
             explicit = item.get("explicit") is True or "ioc_article" not in event
-            add(item, stamp, evidence, item.get("role") in ATTACK_ROLES, explicit)
+            add(item, stamp, evidence, item.get("role") in ATTACK_ROLES, explicit,
+                dict(context, roles=[item.get("role")]))
     for entry in insights:
         evidence = {"kind": "insight", "url": entry.get("url"), "title": entry.get("title")}
         stamp = timestamp(entry.get("analyzed_at"))
+        targets = entry.get("targets") or {}
+        context = {"malware": _names(targets.get("malware") or []), "actors": _names(targets.get("actors") or [])}
         for item in entry.get("iocs") or []:
             if not isinstance(item, dict) or item.get("role") in source_evidence.CONTEXT_ROLES:
                 continue
             if item.get("type") in HASH_LENGTHS or item.get("actionable") is True:
                 proof_url = source_url(item.get("source_url")) or evidence["url"]
-                add(item, stamp, {**evidence, "url": proof_url}, item.get("actionable") is True)
+                add(item, stamp, {**evidence, "url": proof_url}, item.get("actionable") is True,
+                    context=dict(context, roles=[item.get("role")]))
     for event, items in image_results:
         evidence = {"kind": "image", "url": event.get("url"), "title": event.get("title")}
+        context = {"malware": _names(event.get("malware_family")), "actors": _names(event.get("threat_actor"))}
         for item in items:
-            add(item, timestamp(event.get("fetched_at")), evidence)
-    per_day = {}
-    for row in sorted(rows.values(), key=lambda row: (row["status"] == "reported", row["last_collected_at"]), reverse=True):
-        group = per_day.setdefault(row["date"], [])
-        if len(group) < MAX_PER_DAY:
-            group.append(row)
-    return {"timezone": "Asia/Seoul", "retention_days": DAYS,
-            "items": [row for day in sorted(per_day, reverse=True) for row in per_day[day]]}
+            add(item, timestamp(event.get("fetched_at")), evidence, context=context)
+    items = []
+    for row in rows.values():
+        row["dates"] = sorted(row["dates"], reverse=True)
+        row["date"] = row["dates"][0]          # 예전 화면·CSV와의 호환: 마지막으로 확인된 날
+        row["reports"] = len({source["url"] for source in row["sources"]})
+        items.append(row)
+    items.sort(key=lambda row: row["last_collected_at"], reverse=True)
+    return {"timezone": "Asia/Seoul", "retention_days": DAYS, "items": items[:MAX_PER_DAY * DAYS]}
 
 
 def publish(data_dir, events_path=None, insights=None, now=None):
