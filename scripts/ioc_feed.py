@@ -182,11 +182,21 @@ def indicator(row):
     return None
 
 
+def _parsable(row):
+    """IOC 표기 일부("hxxps://[.]…")는 URL 파서가 ValueError를 낸다(실측: Securelist 기사). 그 값 하나로
+    기사 처리 전체가 멈추지 않게 미리 뺀다."""
+    try:
+        urlsplit(str(row.get("value") or ""))
+        return True
+    except ValueError:
+        return False
+
+
 def article_iocs(text, url):
     """Look for context in the source body before the collector discards it."""
     if not text:
         return []
-    rows = [row for row in source_evidence.extract_report_iocs(text, limit=80) if indicator(row)]
+    rows = [row for row in source_evidence.extract_report_iocs(text, limit=80) if indicator(row) and _parsable(row)]
     rows, _ = source_evidence.filter_iocs(rows, [url])
     assessed = source_evidence.assess_iocs(rows, [{"url": url, "text": text}])
     explicit = _explicit_values(text)
@@ -203,9 +213,31 @@ def article_iocs(text, url):
     return out
 
 
-def records(events_path, oldest):
+def _backfill(path):
+    """ioc_backfill.py가 기사 원문을 다시 읽어 새 기준으로 뽑아 둔 결과(URL별). 본문을 받은 것만."""
+    rows = {}
+    try:
+        with Path(path).open(encoding="utf-8") as file:
+            for line in file:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("url") and row.get("body_chars"):
+                    rows[row["url"]] = row
+    except OSError:
+        pass
+    return rows
+
+
+def records(events_path, oldest, include_all=False, backfill_path=None):
     """보존 기간 안의 IOC가 있는 이벤트. 로그(180MB 넘음)를 끝에서부터 읽고 기간 밖에서 멈춘다 —
-    5분마다 처음부터 읽으면 회차마다 수십만 줄을 해석하게 된다."""
+    5분마다 처음부터 읽으면 회차마다 수십만 줄을 해석하게 된다.
+
+    새 기준 이전에 수집된 기사는 보강 결과(ioc_backfill.jsonl, 같은 폴더)가 있으면 그것을 쓴다 —
+    수집 로그는 보고서·통계의 원장이라 고쳐 쓰지 않는다.
+    """
+    backfill = {} if include_all else _backfill(backfill_path or Path(events_path).with_name("ioc_backfill.jsonl"))
     for line in common_utils.iter_lines_reverse(Path(events_path)):
         try:
             row = json.loads(line)
@@ -214,7 +246,16 @@ def records(events_path, oldest):
         stamp = timestamp(row.get("fetched_at"))
         if stamp and stamp < oldest - READ_MARGIN:
             break
-        if stamp and stamp >= oldest and (row.get("iocs") or row.get("ioc_article") or row.get("ioc_images")):
+        if not stamp or stamp < oldest:
+            continue
+        if include_all:
+            yield row
+            continue
+        extra = backfill.get(row.get("url"))
+        if extra and "ioc_article" not in row:
+            row = dict(row, ioc_article=extra.get("ioc_article") or [],
+                       ioc_images=extra.get("ioc_images") or row.get("ioc_images") or [])
+        if row.get("iocs") or row.get("ioc_article") or row.get("ioc_images"):
             yield row
 
 

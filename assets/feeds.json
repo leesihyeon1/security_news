@@ -103,6 +103,7 @@
     "reliability": "B",
     "rss_url": "https://unit42.paloaltonetworks.com/feed/",
     "fetch_body": true,
+    "body_selector": ".be__contents",
     "ignore_asset_terms": [
       "Paloalto",
       "Palo Alto",
@@ -119,6 +120,7 @@
     "reliability": "B",
     "rss_url": "https://research.checkpoint.com/feed/",
     "fetch_body": true,
+    "body_selector": "#single-post .text",
     "ignore_asset_terms": [
       "Checkpoint",
       "Check Point"
