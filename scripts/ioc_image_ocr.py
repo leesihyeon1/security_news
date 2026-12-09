@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import common_utils
+from ioc_feed import threat_types
 from live_news import public_url
 
 
@@ -91,7 +92,8 @@ def extract_image(url, engine):
             return []
         text = recognize(data, engine)
         if text is not None:
-            return common_utils.extract_iocs(text, limit=30)
+            return [{**item, "threat_types": threat_types(item, text)}
+                    for item in common_utils.extract_iocs(text, limit=30)]
     except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException):
         pass
     return None

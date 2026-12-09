@@ -19,6 +19,18 @@ HASH_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64}
 ATTACK_ROLES = source_evidence.ATTACK_ROLES
 MAX_PER_DAY = 250
 MAX_SOURCES = 8
+THREAT_TERMS = {
+    "botnet": r"botnets?|봇넷",
+    "rat": r"(?-i:RATs?)|remote access trojans?|원격\s*접속\s*트로이목마|원격\s*제어\s*트로이목마",
+    "ransomware": r"ransomware|랜섬웨어",
+    "infostealer": r"info[ -]?stealers?|information stealers?|정보\s*탈취(?:형\s*악성코드|\s*악성코드)|인포스틸러",
+    "loader": r"malware loaders?|payload loaders?|악성코드\s*로더",
+    "backdoor": r"backdoors?|백도어",
+}
+THREAT_PATTERNS = {key: re.compile(r"(?<![a-z0-9_-])(?:" + terms + r")(?![a-z0-9_-])", re.I)
+                   for key, terms in THREAT_TERMS.items()}
+SENTENCE_BREAK = re.compile(r"[.!?]\s+|[。！？]|[\r\n]+")
+NEGATED_ATTRIBUTION = re.compile(r"\b(?:unrelated|instead|unlike|not|no evidence|rather than)\b|무관|아니|않았|미확인", re.I)
 
 
 def timestamp(value):
@@ -69,6 +81,27 @@ def indicator(row):
     return None
 
 
+def threat_types(item, text):
+    """Read explicit threat terms near the exact IOC mention in the same sentence."""
+    normalized = indicator(item)
+    if not normalized or not text:
+        return []
+    value = re.escape(normalized[1])
+    mention = re.compile(r"(?<![a-z0-9_./:@-])" + value + r"(?![a-z0-9_/@-]|\.[a-z0-9_-])", re.I)
+    text = re.sub(r"\bhxxp(?=s?[:\[])", "http", text, flags=re.I)
+    text = text.replace("[.]", ".").replace("[:]", ":")
+    found = set()
+    for sentence in SENTENCE_BREAK.split(text):
+        for match in mention.finditer(sentence):
+            context = sentence[max(0, match.start() - 120):match.start()] + " " + sentence[match.end():match.end() + 120]
+            if NEGATED_ATTRIBUTION.search(context):
+                continue
+            labels = {key for key, pattern in THREAT_PATTERNS.items() if pattern.search(context)}
+            if len(labels) == 1:
+                found.update(labels)
+    return sorted(found)
+
+
 def article_iocs(text, url):
     """Look for context in the source body before the collector discards it."""
     if not text:
@@ -76,7 +109,8 @@ def article_iocs(text, url):
     rows = [row for row in source_evidence.extract_report_iocs(text, limit=80) if indicator(row)]
     rows, _ = source_evidence.filter_iocs(rows, [url])
     assessed = source_evidence.assess_iocs(rows, [{"url": url, "text": text}])
-    return [{"type": row["type"], "value": row["value"], "role": row.get("role", "")}
+    return [{"type": row["type"], "value": row["value"], "role": row.get("role", ""),
+             "threat_types": threat_types(row, text)}
             for row in assessed if row.get("actionable") or row["type"] in HASH_LENGTHS]
 
 
@@ -112,8 +146,14 @@ def build(events, insights, image_results=(), previous=(), now=None):
     now = now or datetime.now(timezone.utc)
     first_day = now.astimezone(KST).date() - timedelta(days=DAYS - 1)
     rows = {}
+    events = list(events)
+    articles = {}
+    for event in events:
+        url = source_url(event.get("url"))
+        if url and event.get("source") in common_utils.SOURCE_LABELS:
+            articles[url] = event
 
-    def add(item, stamp, evidence, confirmed=False):
+    def add(item, stamp, evidence, confirmed=False, labels=()):
         normalized = indicator(item)
         url = source_url(evidence.get("url"))
         if not normalized or not stamp or stamp.astimezone(KST).date() < first_day or stamp > now or not url:
@@ -134,10 +174,21 @@ def build(events, insights, image_results=(), previous=(), now=None):
         row["last_collected_at"] = max(iso, row["last_collected_at"])
         if confirmed and evidence.get("kind") != "image":
             row["status"] = "reported"
-        title = str(evidence.get("title") or "")[:250]
-        evidence = {"kind": evidence["kind"], "url": url, "title": title}
-        if evidence not in row["sources"] and len(row["sources"]) < MAX_SOURCES:
-            row["sources"].append(evidence)
+        article = articles.get(url, {})
+        publisher = common_utils.SOURCE_LABELS.get(article.get("source")) or evidence.get("publisher")
+        title = str(article.get("title") or evidence.get("title") or "")[:250]
+        host = (urlsplit(url).hostname or "").removeprefix("www.")
+        existing = next((source for source in row["sources"]
+                         if (source["kind"], source["url"]) == (evidence["kind"], url)), None)
+        if existing is None:
+            if len(row["sources"]) >= MAX_SOURCES:
+                return
+            existing = {"kind": evidence["kind"], "url": url, "title": "", "publisher": publisher or host,
+                        "threat_types": []}
+            row["sources"].append(existing)
+        existing["title"] = title or existing["title"]
+        existing["publisher"] = publisher or existing["publisher"]
+        existing["threat_types"] = sorted(set(existing["threat_types"]) | (set(labels) & THREAT_TERMS.keys()))
 
     for row in previous:
         if not isinstance(row, dict):
@@ -146,7 +197,8 @@ def build(events, insights, image_results=(), previous=(), now=None):
             if evidence.get("kind") not in {"article", "insight", "image"}:
                 continue
             for field in ("first_collected_at", "last_collected_at"):
-                add(row, timestamp(row.get(field)), evidence, row.get("status") == "reported")
+                add(row, timestamp(row.get(field)), evidence, row.get("status") == "reported",
+                    evidence.get("threat_types") or ())
     for event in events:
         evidence = {"kind": "article", "url": event.get("url"), "title": event.get("title")}
         stamp = timestamp(event.get("fetched_at"))
@@ -158,7 +210,11 @@ def build(events, insights, image_results=(), previous=(), now=None):
             # defanged hosts and hashes from those logs; do not backfill standalone IPs.
             if "ioc_article" not in event and item.get("type") in {"ip", "ipv4", "ipv6"}:
                 continue
-            add(item, stamp, evidence, item.get("role") in ATTACK_ROLES)
+            # Older events have only the saved excerpt. Use it if it contains the IOC verbatim.
+            labels = item.get("threat_types")
+            if labels is None:
+                labels = threat_types(item, event.get("summary"))
+            add(item, stamp, evidence, item.get("role") in ATTACK_ROLES, labels)
     for entry in insights:
         evidence = {"kind": "insight", "url": entry.get("url"), "title": entry.get("title")}
         stamp = timestamp(entry.get("analyzed_at"))
@@ -166,12 +222,15 @@ def build(events, insights, image_results=(), previous=(), now=None):
             if not isinstance(item, dict) or item.get("role") in source_evidence.CONTEXT_ROLES:
                 continue
             if item.get("type") in HASH_LENGTHS or item.get("actionable") is True:
-                proof_url = source_url(item.get("source_url")) or evidence["url"]
-                add(item, stamp, {**evidence, "url": proof_url}, item.get("actionable") is True)
+                proof_url = source_url(item.get("source_url"))
+                same_article = not proof_url or proof_url == source_url(evidence["url"])
+                add(item, stamp, {**evidence, "url": proof_url or evidence["url"],
+                                  "title": evidence["title"] if same_article else ""},
+                    item.get("actionable") is True, threat_types(item, item.get("evidence")) if proof_url else ())
     for event, items in image_results:
         evidence = {"kind": "image", "url": event.get("url"), "title": event.get("title")}
         for item in items:
-            add(item, timestamp(event.get("fetched_at")), evidence)
+            add(item, timestamp(event.get("fetched_at")), evidence, labels=item.get("threat_types") or ())
     per_day = {}
     for row in sorted(rows.values(), key=lambda row: (row["status"] == "reported", row["last_collected_at"]), reverse=True):
         group = per_day.setdefault(row["date"], [])
