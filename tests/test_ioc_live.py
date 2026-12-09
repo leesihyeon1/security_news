@@ -87,3 +87,26 @@ def test_records_stop_reading_once_past_the_retention_window(tmp_path):
     oldest = datetime(2026, 11, 11, tzinfo=timezone.utc)
     rows = list(ioc_feed.records(events, oldest))
     assert [row["ioc_article"][0]["value"] for row in rows] == ["e" * 64]
+
+
+def test_public_feed_keeps_only_clear_indicators():
+    """실측(2026-12-10): 530건 중 525건이 "확인 필요"였고 gitlab.com 같은 정상 서비스가 섞였다."""
+    event = {"source": "x", "title": "Campaign", "url": "https://news.example/a", "fetched_at": "2026-12-09T20:00:00+00:00",
+             "ioc_article": [
+                 {"type": "sha256", "value": "f" * 64, "role": "sample"},             # 해시: 싣는다
+                 {"type": "domain", "value": "plain-mention.com", "role": "unknown"},  # 평문 언급: 뺀다
+                 {"type": "domain", "value": "written-as-ioc.net", "role": "unknown", "explicit": True},
+                 {"type": "domain", "value": "c2-server.org", "role": "c2"},           # 공격 역할: 싣는다
+                 {"type": "domain", "value": "gitlab.com", "role": "unknown", "explicit": True},
+                 {"type": "domain", "value": "u1.ct.sendgrid.net", "role": "c2"},
+             ]}
+    rows = ioc_feed.build([event], [], [], [], NOW)["items"]
+    assert sorted(row["value"] for row in rows) == ["c2-server.org", "f" * 64, "written-as-ioc.net"]
+
+
+def test_article_iocs_mark_values_written_in_ioc_notation():
+    text = ("Indicators: the loader beacons to evil-cdn[.]com and hxxp://drop-zone[.]net/a.bin. "
+            "Docs are hosted on example-docs.com for reference.")
+    rows = {row["value"]: row for row in ioc_feed.article_iocs(text, "https://news.example/a")}
+    assert rows.get("evil-cdn.com", {}).get("explicit") is True
+    assert "example-docs.com" not in rows or not rows["example-docs.com"].get("explicit")

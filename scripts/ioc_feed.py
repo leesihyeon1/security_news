@@ -21,6 +21,40 @@ HASH_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64}
 ATTACK_ROLES = source_evidence.ATTACK_ROLES
 MAX_PER_DAY = 250
 MAX_SOURCES = 8
+NETWORK_KINDS = {"domain", "url", "ipv4", "ipv6"}
+# 공개 피드에는 분명한 지표만 싣는다(2026-12-10). 이전 피드 530건 중 525건이 "확인 필요"였고, 그
+# 도메인에는 gitlab.com·sendgrid.net 같은 정상 서비스가 섞였다. 기사에서 평문 도메인을 넓게 뽑는
+# 단계(extract_report_iocs)에서 들어온 것들이다.
+#   · 파일 해시: 연구 글의 IOC 목록에서 나온 것이라 그대로 싣는다.
+#   · 도메인·URL·IP: 원문이 공격 역할(C2·유포·유출)을 밝혔거나, 글쓴이가 IOC 표기(foo[.]com,
+#     hxxp://)로 적은 것만 싣는다.
+#   · 공용 플랫폼 도메인 자체(github.com, gitlab.com …)와 메일 추적 링크 도메인은 지표가 아니다.
+#     그 위의 특정 파일 URL은 지표로 남는다.
+SHARED_PLATFORM_DOMAINS = {
+    "github.com", "gitlab.com", "bitbucket.org", "github.io", "githubusercontent.com",
+    "amazonaws.com", "cloudfront.net", "azureedge.net", "windows.net", "googleusercontent.com",
+    "google.com", "googleapis.com", "dropbox.com", "dropboxusercontent.com", "pastebin.com",
+    "discord.com", "discordapp.com", "telegram.org", "t.me", "live.com", "sharepoint.com",
+    "microsoft.com", "apple.com", "cloudflare.com", "b-cdn.net",
+}
+TRACKING_DOMAINS = ("sendgrid.net", "list-manage.com", "mcusercontent.com", "mailchimp.com", "hubspotlinks.com")
+
+
+def _shared_domain(value):
+    value = value.lower()
+    return value in SHARED_PLATFORM_DOMAINS or any(value == d or value.endswith("." + d) for d in TRACKING_DOMAINS)
+
+
+def _explicit_values(text):
+    """글쓴이가 IOC 표기(foo[.]com, hxxp://, 1.2.3[.]4)로 적은 네트워크 지표."""
+    values = {str(row.get("value") or "").lower() for row in common_utils.extract_iocs(text, limit=200)
+              if str(row.get("type") or "").lower() in {"domain", "url"}}
+    for match in re.finditer(r"\b\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3}"
+                             r"(?:\[\.\]|\(\.\)|\.)\d{1,3}\b", text or ""):
+        token = match.group(0)
+        if "[" in token or "(" in token:
+            values.add(re.sub(r"\[\.\]|\(\.\)", ".", token))
+    return values
 
 # 수집 회차마다(5분) 갱신하는 실시간 IOC 피드. 대시보드 저장소에 커밋하면 회차마다 Vercel
 # 배포가 생기므로, 최신 기사·속보처럼 Redis 키 하나에 두고 /api/ioc가 읽는다.
@@ -95,8 +129,18 @@ def article_iocs(text, url):
     rows = [row for row in source_evidence.extract_report_iocs(text, limit=80) if indicator(row)]
     rows, _ = source_evidence.filter_iocs(rows, [url])
     assessed = source_evidence.assess_iocs(rows, [{"url": url, "text": text}])
-    return [{"type": row["type"], "value": row["value"], "role": row.get("role", "")}
-            for row in assessed if row.get("actionable") or row["type"] in HASH_LENGTHS]
+    explicit = _explicit_values(text)
+    out = []
+    for row in assessed:
+        written = str(row["value"]).lower() in explicit
+        # IOC 표기로 적힌 값은 역할이 적혀 있지 않아도 받는다(참고 링크·정찰 대상은 build가 뺀다).
+        if not (row.get("actionable") or row["type"] in HASH_LENGTHS or written):
+            continue
+        item = {"type": row["type"], "value": row["value"], "role": row.get("role", "")}
+        if written:
+            item["explicit"] = True
+        out.append(item)
+    return out
 
 
 def records(events_path, oldest):
@@ -135,12 +179,17 @@ def build(events, insights, image_results=(), previous=(), now=None):
     first_day = now.astimezone(KST).date() - timedelta(days=DAYS - 1)
     rows = {}
 
-    def add(item, stamp, evidence, confirmed=False):
+    def add(item, stamp, evidence, confirmed=False, explicit=False):
         normalized = indicator(item)
         url = source_url(evidence.get("url"))
         if not normalized or not stamp or stamp.astimezone(KST).date() < first_day or stamp > now or not url:
             return
         kind, value = normalized
+        # 분명한 지표만: 네트워크 지표는 공격 역할이 밝혀졌거나 IOC 표기로 적힌 것만 받는다.
+        if kind in NETWORK_KINDS and not (confirmed and evidence.get("kind") != "image") and not explicit:
+            return
+        if kind == "domain" and _shared_domain(value):
+            return
         if kind in ("domain", "url"):
             # Publisher links and domain references do not become indicators.
             keep, _ = source_evidence.filter_iocs([{"type": kind, "value": value}], [url])
@@ -156,6 +205,8 @@ def build(events, insights, image_results=(), previous=(), now=None):
         row["last_collected_at"] = max(iso, row["last_collected_at"])
         if confirmed and evidence.get("kind") != "image":
             row["status"] = "reported"
+        if explicit:
+            row["explicit"] = True
         title = str(evidence.get("title") or "")[:250]
         evidence = {"kind": evidence["kind"], "url": url, "title": title}
         if evidence not in row["sources"] and len(row["sources"]) < MAX_SOURCES:
@@ -168,7 +219,8 @@ def build(events, insights, image_results=(), previous=(), now=None):
             if evidence.get("kind") not in {"article", "insight", "image"}:
                 continue
             for field in ("first_collected_at", "last_collected_at"):
-                add(row, timestamp(row.get(field)), evidence, row.get("status") == "reported")
+                add(row, timestamp(row.get(field)), evidence, row.get("status") == "reported",
+                    row.get("explicit") is True)
     for event in events:
         evidence = {"kind": "article", "url": event.get("url"), "title": event.get("title")}
         stamp = timestamp(event.get("fetched_at"))
@@ -180,7 +232,9 @@ def build(events, insights, image_results=(), previous=(), now=None):
             # defanged hosts and hashes from those logs; do not backfill standalone IPs.
             if "ioc_article" not in event and item.get("type") in {"ip", "ipv4", "ipv6"}:
                 continue
-            add(item, stamp, evidence, item.get("role") in ATTACK_ROLES)
+            # 예전 로그의 iocs는 IOC 표기로 적힌 도메인·URL만 뽑은 것이다(common_utils.extract_iocs).
+            explicit = item.get("explicit") is True or "ioc_article" not in event
+            add(item, stamp, evidence, item.get("role") in ATTACK_ROLES, explicit)
     for entry in insights:
         evidence = {"kind": "insight", "url": entry.get("url"), "title": entry.get("title")}
         stamp = timestamp(entry.get("analyzed_at"))
