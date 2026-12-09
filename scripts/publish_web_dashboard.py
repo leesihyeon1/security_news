@@ -36,6 +36,7 @@ import featured_sources
 import github_advisory_feed
 import incident_archive
 import intelligence_dashboard
+import ioc_feed
 from dashboard_text import event_summary, public_text
 
 for stream in (sys.stdout, sys.stderr):
@@ -378,6 +379,11 @@ def _write_and_commit(repo, payload, period, date_stamp, data_dir):
             json.dump(payload, file, ensure_ascii=False, indent=2)
     _rebuild_search_index_from_events(repo)
     live_news.write_snapshot(data_dir / "latest-news.json")
+    if period == "daily":
+        try:
+            ioc_feed.publish(data_dir)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print("[!] IOC 피드 발행 보류: {}".format(type(error).__name__))
     try:
         intelligence_dashboard.publish(data_dir)
     except (OSError, ValueError, KeyError, TypeError) as error:

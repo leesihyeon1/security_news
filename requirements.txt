@@ -3,3 +3,8 @@ beautifulsoup4>=4.12.0
 lxml>=5.0.0
 pytest>=8.0.0
 redis>=5.0.0
+winrt-Windows.Foundation; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Globalization; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Graphics.Imaging; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Media.Ocr; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Storage.Streams; sys_platform == "win32" and python_version >= "3.11"
