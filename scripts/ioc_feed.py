@@ -154,6 +154,24 @@ def source_url(value):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 
+TLD_FILE = Path(__file__).resolve().parent.parent / "assets" / "iana_tlds.txt"
+_TLDS = None
+
+
+def _real_tld(host):
+    """IANA 최상위 도메인 목록에 있는 끝말인가. 기사 속 코드(threading.thread, builder.createfile)와
+    파일명(data.mdb)이 도메인으로 읽혔다(실측 2026-12-10 보강 결과). 목록 파일이 없으면 막지 않는다."""
+    global _TLDS
+    if _TLDS is None:
+        try:
+            _TLDS = {line.strip().lower() for line in TLD_FILE.read_text(encoding="utf-8").splitlines()
+                     if line.strip() and not line.startswith("#")}
+        except OSError:
+            _TLDS = set()
+    # .onion은 IANA 목록에 없는 특수 용도 도메인이지만 랜섬웨어 유출 사이트 등 실제 지표다.
+    return not _TLDS or host.rsplit(".", 1)[-1].lower() in _TLDS | {"onion"}
+
+
 def indicator(row):
     kind = str(row.get("type") or "").lower()
     value = str(row.get("value") or "").strip().replace("[.]", ".").replace("[:]", ":")
@@ -172,12 +190,16 @@ def indicator(row):
         return f"ipv{address.version}", str(address)
     if kind == "domain":
         value = value.lower().rstrip(".")
-        if not source_evidence.REPORT_HOST_RE.fullmatch(value) or value.endswith((".local", ".internal", ".test", ".example")):
+        if (not source_evidence.REPORT_HOST_RE.fullmatch(value) or value.endswith((".local", ".internal", ".test", ".example"))
+                or not _real_tld(value)):
             return None
         return None if common_utils.is_benign_ioc(kind, value) else (kind, value)
     if kind == "url" and public_url(value):
         parts = urlsplit(value)
-        if not parts.query and not parts.fragment and not common_utils.is_benign_ioc(kind, value):
+        host = parts.hostname or ""
+        literal_ip = re.fullmatch(r"[0-9.]+|\[?[0-9a-f:]+\]?", host, re.I)
+        if (not parts.query and not parts.fragment and not common_utils.is_benign_ioc(kind, value)
+                and (literal_ip or _real_tld(host))):
             return kind, urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", ""))
     return None
 

@@ -157,3 +157,14 @@ def test_one_row_per_indicator_with_dates_reports_and_context():
     again = ioc_feed.build([], [], [], rows, NOW)["items"]
     kept = next(r for r in again if r["value"] == H_D)
     assert kept["dates"] == row["dates"] and kept["malware"] == ["CoffeeLoader"] and kept["reports"] == 2
+
+
+def test_code_identifiers_and_file_names_are_not_domains():
+    """실측(보강 결과): 기사 속 코드·파일명이 도메인으로 읽혔다."""
+    for value in ("threading.thread", "t1.start", "builder.createfile", "bytes.length", "data.mdb"):
+        assert ioc_feed.indicator({"type": "domain", "value": value}) is None, value
+    for value in ("ttl.sh", "bore.pub", "evil-relay.dev", "c2.example-host.co.kr",
+                  "ustar3rqxgnskzgnwkgpofgtvxevm6cx3lxdbwt4mndtveqyaohid.onion"):
+        assert ioc_feed.indicator({"type": "domain", "value": value}) == ("domain", value), value
+    assert ioc_feed.indicator({"type": "url", "value": "http://payload.start/a.bin"}) is None
+    assert ioc_feed.indicator({"type": "url", "value": "http://45.89.229.19/a.bin"})
