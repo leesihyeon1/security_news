@@ -46,6 +46,37 @@ def test_private_addresses_reference_links_and_old_rows_stay_out():
     assert ioc_feed.build([event, old_event], [], now=NOW)["items"] == []
 
 
+def test_threat_category_matches_exact_ioc_evidence():
+    item = {"type": "domain", "value": "cncr.suspicious-site.net"}
+    assert ioc_feed.threat_types(item, "봇넷 C2 서버는 cncr[.]suspicious-site[.]net입니다.") == ["botnet"]
+    assert ioc_feed.threat_types(item, "RAT C2: cncr[.]suspicious-site[.]net.") == ["rat"]
+    for text in (
+        "A RAT was reported. See cncr.suspicious-site.net.",
+        "RAT C2: cncr.suspicious-site.net.other.com.",
+        "RAT and botnet reports cite cncr.suspicious-site.net.",
+        "The RAT is unrelated to cncr.suspicious-site.net.",
+    ):
+        assert ioc_feed.threat_types(item, text) == []
+
+
+def test_publisher_and_threat_types_preserve_existing_ioc_fields():
+    event = {"source": "thehackernews", "url": URL, "title": "Actual article", "fetched_at": NOW.isoformat(),
+             "summary": f"RAT payload: {HASH['value']}.", "malware_family": "Sample Family", "ioc_article": [HASH]}
+    other_url = "https://sub.other-source.net/report"
+    insight = {"url": URL, "title": "Parent article", "analyzed_at": NOW.isoformat(), "iocs": [
+        {**HASH, "source_url": other_url, "evidence": f"Botnet sample: {HASH['value']}."},
+    ]}
+    previous = ioc_feed.build([{**event, "source": None, "summary": ""}], [], now=NOW)["items"]
+    items = ioc_feed.build([event], [insight], previous=previous, now=NOW)["items"]
+    assert len(items) == 1
+    assert items[0]["malware"] == ["Sample Family"]
+    assert items[0]["reports"] == 2
+    article, reference = items[0]["sources"]
+    assert (article["publisher"], article["threat_types"]) == ("The Hacker News", ["rat"])
+    assert (reference["publisher"], reference["threat_types"], reference["title"]) == ("sub.other-source.net", ["botnet"], "")
+    assert ioc_feed.build([], [], previous=items, now=NOW)["items"] == items
+
+
 def test_image_uses_only_same_origin_for_ocr_and_reuses_cache(tmp_path, monkeypatch):
     markup = BeautifulSoup('<article><figure><img src="/figure.png" alt="Screenshot"></figure>'
                            '<figure><img src="https://elsewhere.net/figure.png" alt="IOC table"></figure></article>',
