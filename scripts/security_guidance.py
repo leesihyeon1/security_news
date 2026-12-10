@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
+import compliance_evidence
 from live_news import KST
 
 
@@ -24,20 +25,72 @@ GUIDE_SOURCES = {
 }
 LAW_SOURCES = {
     "privacy-act": ("개인정보 보호법", "개인정보", "/lsRvsDocListP.do?lsId=011357"),
+    "privacy-decree": ("개인정보 보호법 시행령", "개인정보", "/lsRvsDocListP.do?lsId=011468"),
+    "location-act": ("위치정보의 보호 및 이용 등에 관한 법률", "개인정보", "/lsRvsDocListP.do?lsId=009882"),
     "network-act": ("정보통신망 이용촉진 및 정보보호 등에 관한 법률", "사고 대응", "/lsRvsDocListP.do?lsId=000030"),
     "cloud-act": ("클라우드컴퓨팅 발전 및 이용자 보호에 관한 법률", "클라우드", "/lsRvsDocListP.do?lsId=012266"),
     "privacy-safeguards": ("개인정보의 안전성 확보조치 기준", "개인정보",
                            "/LSW/admRulLsInfoP.do?admRulId=73493&efYd=0"),
+    "isms": ("정보보호 및 개인정보보호 관리체계 인증 등에 관한 고시", "인증·ISMS-P", "/LSW/admRulLsInfoP.do?admRulId=23559&efYd=0"),
+    "csap": ("클라우드컴퓨팅서비스 보안인증에 관한 고시", "클라우드", "/행정규칙/클라우드컴퓨팅서비스보안인증에관한고시"),
+    "disclosure": ("정보보호 공시에 관한 고시", "보안 공시", "/LSW/admRulLsInfoP.do?admRulId=70686&efYd=0"),
+    "critical-act": ("정보통신기반 보호법", "기반시설", "/lsRvsDocListP.do?lsId=009182"),
+    "security-industry-act": ("정보보호산업의 진흥에 관한 법률", "보안 공시", "/lsRvsDocListP.do?lsId=012310"),
+    "finance-act": ("전자금융거래법", "금융", "/lsRvsDocListP.do?lsId=010199"),
+    "credit-data-act": ("신용정보의 이용 및 보호에 관한 법률", "금융", "/lsRvsDocListP.do?lsId=001540"),
+    "finance-rules": ("전자금융감독규정", "금융", "/LSW/admRulLsInfoP.do?admRulId=21828&efYd=0"),
+    "public-act": ("전자정부법", "공공", "/lsRvsDocListP.do?lsId=009199"),
+    "public-systems": ("행정기관 및 공공기관 정보시스템 구축·운영 지침", "공공", "/LSW/admRulLsInfoP.do?admRulId=33489&efYd=0"),
+    "ai-act": ("인공지능 발전과 신뢰 기반 조성 등에 관한 기본법", "AI·데이터", "/lsRvsDocListP.do?lsId=014820"),
+    "ai-decree": ("인공지능 발전과 신뢰 기반 조성 등에 관한 기본법 시행령", "AI·데이터", "/lsRvsDocListP.do?lsId=015032"),
+    "software-act": ("소프트웨어 진흥법", "공급망", "/lsRvsDocListP.do?lsId=000751"),
 }
+NOTICE_SOURCES = {
+    "msit-notice": ("과학기술정보통신부", "https://www.msit.go.kr/bbs/list.do?bbsSeqNo=84&mId=109&mPid=103&sCode=user",
+                    "/bbs/view.do", "nttSeqNo", "tr"),
+    "pipc-notice": ("개인정보보호위원회", "https://pipc.go.kr/np/cop/bbs/selectBoardList.do?bbsId=BS061&mCode=C010010000",
+                    "/np/cop/bbs/selectBoardArticle.do", "nttId", "tr"),
+    "fsc-notice": ("금융위원회", "https://www.fsc.go.kr/po040301", "/po040301/view", "noticeId", "li"),
+    "krcert-alert": ("보호나라", "https://www.krcert.or.kr/kr/bbs/list.do?bbsId=B0000133&menuNo=205020",
+                     "/kr/bbs/view.do", "nttId", "tr"),
+}
+MSIT_NOTICE_REFERENCES = {
+    "3186354": ("2026-04-01", "보안 공시", "정보보호 공시에 관한 고시 일부개정안 재행정예고"),
+    "3186400": ("2026-09-09", "보안 운영", "과학기술정보통신부 정보보안 기본지침 일부개정안 행정예고"),
+    "3186315": ("2025-11-12", "AI·데이터", "인공지능기본법 시행령 제정안 입법예고"),
+}
+LAW_EXTRA_VERSIONS = {"disclosure": ("/행정규칙/정보보호공시에관한고시/(2026-58,20261027)",)}
 DATE_TEXT = r"\d{4}\s*[-.]\s*\d{1,2}\s*[-.]\s*\d{1,2}\.?"
 LAW_VERSION = re.compile(r"\[시행\s+(" + DATE_TEXT + r")\]\s*\[([^,\]]+),\s*("
                          + DATE_TEXT + r"),\s*([^,\]]+)\]")
 GUIDANCE_TITLE = re.compile(r"안내서|매뉴얼|가이드|지침|보안\s*수칙|체크리스트|권고|실무|로드맵")
 TOPICS = (
+    ("인증·ISMS-P", re.compile(r"ISMS|관리체계\s*인증", re.I)),
+    ("보안 공시", re.compile(r"정보보호\s*공시")),
+    ("기반시설", re.compile(r"기반\s*시설")),
+    ("금융", re.compile(r"전자금융|금융\s*보안|금융\s*데이터|금융권.*(?:보안|침해|가명)")),
+    ("공공", re.compile(r"전자정부|공공기관|공공시스템|행정기관")),
     ("클라우드", re.compile(r"클라우드|cloud|saas|iaas", re.I)),
     ("개인정보", re.compile(r"개인정보|가명정보|개인\s*정보|프라이버시")),
     ("사고 대응", re.compile(r"침해사고|침해\s*대응|사이버\s*위협|랜섬웨어|피싱|신고|사고\s*대응")),
+    ("AI·데이터", re.compile(r"인공지능|에이전틱|\bAI\b|데이터\s*보호", re.I)),
+    ("공급망", re.compile(r"공급망|SBOM", re.I)),
 )
+NOTICE_PATTERN = re.compile(r"입법예고|행정예고|규정변경예고")
+URGENT_PATTERN = re.compile(r"긴급\s*(?:보안|패치|업데이트|권고)|(?:실제|활발히)\s*악용|악용\s*확인|제로데이")
+APPLIES_TO = {
+    "개인정보": "개인정보처리자 및 처리시스템 운영 조직",
+    "사고 대응": "정보통신서비스 운영 조직 및 사고 대응 담당",
+    "기반시설": "지정된 주요정보통신기반시설 관리기관",
+    "인증·ISMS-P": "ISMS·ISMS-P 의무 대상 또는 인증을 준비하는 조직",
+    "클라우드": "클라우드 서비스 제공·이용 조직",
+    "보안 공시": "정보보호 공시 의무 해당 여부를 검토하는 조직",
+    "금융": "금융회사·전자금융업자 및 관련 수탁 조직",
+    "공공": "행정기관·공공기관 및 관련 사업 수행 조직",
+    "AI·데이터": "AI 개발·제공·이용 조직",
+    "공급망": "소프트웨어 공급자 및 도입·조달 조직",
+    "보안 운영": "보안 운영·서비스 관리 조직",
+}
 
 
 def iso_date(value):
@@ -82,9 +135,44 @@ def parse_guides(source, soup, today):
     return list(rows.values())
 
 
+def parse_notices(source, soup, today):
+    agency, board, detail_path, id_field, selector = NOTICE_SOURCES[source]
+    board_parts = urlsplit(board)
+    fixed_query = {key: values[0] for key, values in parse_qs(board_parts.query).items()}
+    records = {}
+    for link in soup.select("a[href]"):
+        parts = urlsplit(urljoin(board, link["href"]))
+        item_id = parse_qs(parts.query).get(id_field, [""])[0]
+        if parts.scheme != "https" or parts.netloc != board_parts.netloc or parts.path != detail_path or not item_id.isdigit():
+            continue
+        parent = link.find_parent(selector)
+        title = " ".join(link.stripped_strings)
+        if not parent or not title:
+            continue
+        text = parent.get_text(" ", strip=True)
+        dates = [day for match in re.finditer(DATE_TEXT, text) if (day := iso_date(match.group()))]
+        if not dates or dates[0] > today:
+            continue
+        topic = next((name for name, pattern in TOPICS if pattern.search(title)), "")
+        if source == "krcert-alert":
+            topic = topic or "보안 운영"
+            kind = "urgent" if URGENT_PATTERN.search(title) else "advisory"
+        elif topic and NOTICE_PATTERN.search(title):
+            kind = "proposal"
+        else:
+            continue
+        deadline = dates[1] if kind == "proposal" and "예고기간" in text and len(dates) >= 2 else ""
+        records[item_id] = {
+            "id": f"{source}:{item_id}", "kind": kind, "source": source, "agency": agency, "title": title[:250],
+            "topic": topic, "published_at": dates[0], "effective_at": "", "deadline": deadline, "change": "new",
+            "url": urljoin(board, detail_path) + "?" + urlencode({**fixed_query, id_field: item_id}),
+        }
+    return list(records.values())
+
+
 def parse_law(source, soup, today):
     title, topic, path = LAW_SOURCES[source]
-    notice = source == "privacy-safeguards"
+    notice = "admRul" in path or path.startswith("/행정규칙")
     records = {}
     for header in soup.select("p.subTit" if notice else ".subtit1"):
         version = LAW_VERSION.search(" ".join(header.get_text(" ", strip=True).split()))
@@ -104,36 +192,99 @@ def parse_law(source, soup, today):
             version_path = ",".join((effective.replace("-", ""), number_match[1], published.replace("-", "")))
             url = LAW_ROOT + "/법령/" + quote(title.replace(" ", "")) + "/(" + version_path + ")"
         row_id = f"{source}:{published}:{effective}:{number_match[1]}"
+        issuer = re.split(r"고시|훈령|예규", number)[0].strip() if notice else "법제처 국가법령정보센터"
         records[row_id] = {
-            "id": row_id, "kind": "law", "source": source, "agency": "법제처 국가법령정보센터",
+            "id": row_id, "kind": "law", "source": source, "agency": issuer, "series": source,
+            "document_number": number.strip(), "document_type": "행정규칙" if notice else "법령",
             "title": title, "topic": topic, "published_at": published, "effective_at": effective,
             "change": "new" if change == "제정" else "revised", "revision": change, "url": url,
         }
     ordered = sorted(records.values(), key=lambda row: (row["effective_at"], row["published_at"]), reverse=True)
     future = [row for row in ordered if row["effective_at"] > today]
     current = [row for row in ordered if row["effective_at"] <= today]
-    return future + current[:3]
+    return [dict(row, version_state="upcoming") for row in future] + [
+        dict(row, version_state="active" if index == 0 else "historical") for index, row in enumerate(current[:3])
+    ]
 
 
 def _collect(source, today):
-    guide = source in GUIDE_SOURCES
-    url = GUIDE_SOURCES[source][1] if guide else LAW_ROOT + LAW_SOURCES[source][2]
-    response = requests.get(url, timeout=(4, 8))
-    response.raise_for_status()
-    if urlsplit(response.url).hostname != urlsplit(url).hostname:
-        raise ValueError("Unexpected source host")
-    soup = BeautifulSoup(response.content, "html.parser")
-    return parse_guides(source, soup, today) if guide else parse_law(source, soup, today)
+    if source in GUIDE_SOURCES:
+        parser, url = parse_guides, GUIDE_SOURCES[source][1]
+    elif source in NOTICE_SOURCES:
+        parser, url = parse_notices, NOTICE_SOURCES[source][1]
+    else:
+        parser, url = parse_law, LAW_ROOT + LAW_SOURCES[source][2]
+    urls = [url]
+    if source == "msit-notice":
+        urls.extend(f"{url}&pageIndex={page}" for page in (2, 3, 4))
+    elif source in LAW_EXTRA_VERSIONS:
+        urls.extend(LAW_ROOT + path for path in LAW_EXTRA_VERSIONS[source])
+    rows = {}
+    for address in urls:
+        try:
+            response = requests.get(address, timeout=(4, 8))
+            response.raise_for_status()
+            if urlsplit(response.url).hostname != urlsplit(url).hostname:
+                raise ValueError("Unexpected source host")
+            soup = BeautifulSoup(response.content, "html.parser")
+            rows.update((row["id"], row) for row in parser(source, soup, today))
+            if source == "msit-notice":
+                for row in _msit_listing(soup, url, today):
+                    rows[row["id"]] = row
+        except requests.RequestException:
+            if address == url:
+                raise
+    if source == "msit-notice":
+        for item_id, (day, topic, title) in MSIT_NOTICE_REFERENCES.items():
+            if day <= today and f"{source}:{item_id}" not in rows:
+                row = _msit_row(url, item_id, day, topic, title)
+                rows[row["id"]] = row
+    if source in LAW_EXTRA_VERSIONS:
+        current = sorted((row for row in rows.values() if row["effective_at"] <= today),
+                         key=lambda row: (row["effective_at"], row["published_at"]), reverse=True)
+        for index, row in enumerate(current):
+            row["version_state"] = "active" if index == 0 else "historical"
+    return list(rows.values())
 
 
-def publish(data_dir, now=None, collect=_collect):
+def _msit_row(board, item_id, day, topic, title):
+    query = parse_qs(urlsplit(board).query)
+    url = urljoin(board, "/bbs/view.do") + "?" + urlencode(
+        {**{key: value[0] for key, value in query.items()}, "nttSeqNo": item_id})
+    return {"id": f"msit-notice:{item_id}", "kind": "proposal", "source": "msit-notice",
+            "agency": "과학기술정보통신부", "title": title[:250], "topic": topic,
+            "published_at": day, "effective_at": "", "deadline": "", "change": "new", "url": url}
+
+
+def _msit_listing(soup, board, today):
+    rows = []
+    for link in soup.select('.board_list a[href*="nttSeqNo="]'):
+        title = " ".join(link.stripped_strings)
+        topic = next((name for name, pattern in TOPICS if pattern.search(title)), "")
+        if not topic and re.search(r"정보보안|정보보호|사이버안전", title):
+            topic = "보안 운영"
+        if not topic or not NOTICE_PATTERN.search(title):
+            continue
+        item_id = parse_qs(urlsplit(link["href"]).query).get("nttSeqNo", [""])[0]
+        box = link.find_parent(class_="toggle")
+        details = box.find_next_sibling() if box else None
+        nearby = box.get_text(" ", strip=True) if box else title
+        if details and "nttSeqNo=" not in str(details):
+            nearby += " " + details.get_text(" ", strip=True)
+        match = re.search(DATE_TEXT, nearby)
+        if match and item_id.isdigit() and (day := iso_date(match.group())) and day <= today:
+            rows.append(_msit_row(board, item_id, day, topic, title))
+    return rows
+
+
+def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_evidence.publish):
     today = (now or datetime.now(KST)).astimezone(KST).date().isoformat()
     path = Path(data_dir) / FILENAME
     try:
         previous = json.loads(path.read_text(encoding="utf-8")).get("items", [])
     except (OSError, ValueError, AttributeError):
         previous = []
-    sources = tuple(GUIDE_SOURCES) + tuple(LAW_SOURCES)
+    sources = tuple(GUIDE_SOURCES) + tuple(LAW_SOURCES) + tuple(NOTICE_SOURCES)
     items = []
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {source: executor.submit(collect, source, today) for source in sources}
@@ -144,13 +295,24 @@ def publish(data_dir, now=None, collect=_collect):
             except (requests.RequestException, ValueError) as error:
                 print(f"[!] 가이드·법령 {source} 조회 보류: {type(error).__name__}")
                 fresh = []
-            if not fresh or source in GUIDE_SOURCES:
+            if not fresh or source in GUIDE_SOURCES or source in NOTICE_SOURCES:
                 fresh = list({row["id"]: row for row in (*saved, *fresh)}.values())
-            items.extend(sorted(fresh, key=lambda row: row["published_at"], reverse=True)[:40])
+            for row in sorted(fresh, key=lambda row: row["published_at"], reverse=True)[:64]:
+                items.append({**row, "audience": APPLIES_TO.get(row.get("topic"), ""), "applicability": "review"})
     if not items:
         raise ValueError("공식 가이드·법령 자료가 비어 있습니다")
+    subjects = sorted(((re.sub(r"\W", "", data[0]), source) for source, data in LAW_SOURCES.items()),
+                      key=lambda item: -len(item[0]))
+    for row in items:
+        if row.get("kind") == "proposal":
+            normalized_title = re.sub(r"\W", "", row["title"])
+            row["related_series"] = next((source for subject, source in subjects if subject in normalized_title), "")
     payload = {"items": sorted(items, key=lambda row: row["published_at"], reverse=True)}
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        publish_evidence(path.parent, payload["items"], {source: LAW_ROOT + data[2] for source, data in LAW_SOURCES.items()})
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"[!] 컴플라이언스 근거 발행 보류: {type(error).__name__}")
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import requests
 from bs4 import BeautifulSoup
 
+import compliance_evidence
 import security_guidance
 
 
@@ -47,10 +48,49 @@ def test_publication_reuses_last_snapshot_for_unavailable_source(tmp_path):
         assert today == "2026-12-10"
         return [row] if source == "kisa" else []
 
-    first = security_guidance.publish(tmp_path, now=now, collect=collect)
+    def skip_evidence(*args):
+        pass
+
+    first = security_guidance.publish(tmp_path, now=now, collect=collect, publish_evidence=skip_evidence)
 
     def unavailable(source, today):
         raise requests.Timeout
 
-    assert security_guidance.publish(tmp_path, now=now, collect=unavailable) == first
+    assert security_guidance.publish(tmp_path, now=now, collect=unavailable, publish_evidence=skip_evidence) == first
     assert not (tmp_path / "security-guidance.tmp").exists()
+
+
+def test_finance_proposal_has_comment_deadline_and_no_effective_date():
+    markup = BeautifulSoup("""
+    <li><a href="/po040301/view?noticeId=123">전자금융감독규정 규정변경예고</a>
+    예고기간 : 2026-11-18 ~ 2026-11-30</li>
+    <li><a href="/po040301/view?noticeId=124">보험업법 개정 입법예고</a>
+    예고기간 : 2026-11-18 ~ 2026-11-30</li>
+    """, "html.parser")
+    row, = security_guidance.parse_notices("fsc-notice", markup, "2026-12-10")
+    assert (row["kind"], row["topic"], row["deadline"], row["effective_at"]) == (
+        "proposal", "금융", "2026-11-30", "")
+
+
+def test_latest_alert_rule_requires_explicit_urgency():
+    markup = BeautifulSoup("""
+    <table><tbody><tr><td><a href="/kr/bbs/view.do?nttId=123">제품 정기 보안 업데이트 권고</a></td>
+    <td>2026-12-09</td></tr><tr><td><a href="/kr/bbs/view.do?nttId=124">제품 취약점 실제 악용 확인</a></td>
+    <td>2026-12-10</td></tr></tbody></table>
+    """, "html.parser")
+    routine, urgent = security_guidance.parse_notices("krcert-alert", markup, "2026-12-10")
+    assert routine["kind"] == "advisory"
+    assert urgent["kind"] == "urgent"
+
+
+def test_version_evidence_does_not_mix_effective_dates():
+    markup = BeautifulSoup("""
+    <div><div class="subtit1">[시행 2027. 3. 9.] [법률 제21910호, 2026. 9. 8., 일부개정]</div>
+    <div class="pgroup"><p>제28조 적용 기준을 변경한다.</p><p>부칙 시행일을 정한다.</p></div></div>
+    <div><div class="subtit1">[시행 2027. 9. 9.] [법률 제21910호, 2026. 9. 8., 일부개정]</div>
+    <div class="pgroup"><p>제30조 다른 항목을 변경한다.</p></div></div>
+    """, "html.parser")
+    rows = security_guidance.parse_law("privacy-act", markup, "2026-12-10")
+    documented = compliance_evidence.revision_evidence(rows, markup)
+    assert documented[rows[0]["id"]]["sections"][0]["label"] == "제30조"
+    assert [part["label"] for part in documented[rows[1]["id"]]["sections"]] == ["제28조", "부칙"]
