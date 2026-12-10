@@ -132,6 +132,8 @@ def test_publish_writes_json_and_commits(tmp_path, monkeypatch):
     monkeypatch.setattr(pwd.featured_sources, "publish", lambda data_dir, **kwargs: None)
     monkeypatch.setattr(pwd.intelligence_dashboard, "publish", lambda data_dir, **kwargs: None)
     monkeypatch.setattr(pwd.github_advisory_feed, "publish", lambda data_dir, **kwargs: None)
+    monkeypatch.setattr(pwd.security_guidance, "publish", lambda data_dir: (data_dir / "security-guidance.json").write_text(
+        '{"items":[]}', encoding="utf-8"))
     monkeypatch.setattr(pwd.event_calendar, "from_collected_events", lambda *args, **kwargs: [])
     monkeypatch.setattr(pwd.incident_archive, "publish", lambda data_dir, **kwargs: None)
     monkeypatch.setattr(pwd.incident_archive, "discover", lambda *args, **kwargs: 0)
@@ -143,6 +145,7 @@ def test_publish_writes_json_and_commits(tmp_path, monkeypatch):
     history = json.loads((repo / "dashboard" / "data" / "daily-2026-01-02.json").read_text(encoding="utf-8"))
     assert latest == payload
     assert history == payload
+    assert (repo / "dashboard" / "data" / "security-guidance.json").is_file()
     pushed = subprocess.run(["git", "log", "-1", "--format=%s", "main"], cwd=remote,
                             capture_output=True, text=True, check=True).stdout.strip()
     assert pushed == "Update daily report (2026-01-02)"
