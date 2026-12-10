@@ -127,8 +127,9 @@ def image_indicators(events, now, cache_path=None):
             elif url and engine and len(attempted) < MAX_NEW_IMAGES and url not in attempted:
                 attempted.add(url)
                 found = extract_image(url, engine)
-                if found is not None:
-                    cache[url] = {"at": now.isoformat(), "items": found}
+                # 실패한 이미지도 기록한다 — 수집 회차마다(5분) 같은 이미지를 다시 내려받지 않게.
+                cache[url] = {"at": now.isoformat(), "items": found or []}
+                if found:
                     items.extend(found)
         if items:
             pending.append((event, items))

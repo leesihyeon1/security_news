@@ -290,7 +290,8 @@ def fetch_article_body(feed, url, article=None):
     # select_one으로 첫 조각만 가져오면 본문이 잘려버리므로 매칭되는 조각을 전부 합친다.
     containers = soup.select(feed["body_selector"]) if feed.get("body_selector") else []
     if not containers:
-        article_node = soup.find("article")
+        # <article>가 없는 사이트(Unit 42 등)는 <main>을 쓴다 — 없으면 본문을 못 받아 IOC가 0건이었다.
+        article_node = soup.find("article") or soup.find("main")
         containers = [article_node] if article_node is not None else []
     if containers:
         if article is not None:
@@ -889,6 +890,11 @@ def main():
             cve_breaking.refresh()
         except Exception as error:
             print("[-] 취약점 속보 갱신 건너뜀: {}".format(type(error).__name__))
+        # IOC 탭도 수집 회차마다 갱신한다(내용이 바뀐 회차에만 Redis에 쓴다).
+        try:
+            ioc_feed.refresh_live()
+        except Exception as error:
+            print("[-] 실시간 IOC 피드 갱신 건너뜀: {}".format(type(error).__name__))
 
     if args.dry_run or not results:
         return
