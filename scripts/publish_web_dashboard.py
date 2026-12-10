@@ -37,6 +37,7 @@ import github_advisory_feed
 import incident_archive
 import intelligence_dashboard
 import ioc_feed
+import security_guidance
 from dashboard_text import event_summary, public_text
 
 for stream in (sys.stdout, sys.stderr):
@@ -384,6 +385,10 @@ def _write_and_commit(repo, payload, period, date_stamp, data_dir):
             ioc_feed.publish(data_dir)
         except (OSError, ValueError, KeyError, TypeError) as error:
             print("[!] IOC 피드 발행 보류: {}".format(type(error).__name__))
+        try:
+            security_guidance.publish(data_dir)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print("[!] 가이드·법령 발행 보류: {}".format(type(error).__name__))
     try:
         intelligence_dashboard.publish(data_dir)
     except (OSError, ValueError, KeyError, TypeError) as error:
