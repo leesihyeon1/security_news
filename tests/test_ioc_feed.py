@@ -42,7 +42,7 @@ def test_private_addresses_reference_links_and_old_rows_stay_out():
         {"type": "url", "value": "https://research.samplevendor.com/report?id=42"},
         {"type": "domain", "value": "research.samplevendor.com", "role": "reference"},
     ]}
-    old_event = {**event, "fetched_at": "2026-10-10T01:00:00Z", "ioc_article": [HASH]}
+    old_event = {**event, "fetched_at": "2026-08-10T01:00:00Z", "ioc_article": [HASH]}  # 해시 보존 90일 밖
     assert ioc_feed.build([event, old_event], [], now=NOW)["items"] == []
 
 

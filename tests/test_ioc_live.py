@@ -168,3 +168,44 @@ def test_code_identifiers_and_file_names_are_not_domains():
         assert ioc_feed.indicator({"type": "domain", "value": value}) == ("domain", value), value
     assert ioc_feed.indicator({"type": "url", "value": "http://payload.start/a.bin"}) is None
     assert ioc_feed.indicator({"type": "url", "value": "http://45.89.229.19/a.bin"})
+
+
+def test_retention_depends_on_indicator_type():
+    """IP·URL은 14일, 도메인 30일, 해시 90일."""
+    now = datetime(2026, 12, 11, 3, 0, tzinfo=timezone.utc)
+    def event(day, iocs):
+        return {"fetched_at": f"2026-{day}T01:00:00Z", "url": "https://research.vendor-blog.com/" + day,
+                "title": "Report", "ioc_article": iocs}
+    ip = {"type": "ipv4", "value": "45.89.229.19", "role": "c2"}
+    dom = {"type": "domain", "value": "relay-node.net", "role": "c2"}
+    sha = {"type": "sha256", "value": H_A}
+    items = ioc_feed.build([event("11-20", [ip, dom, sha]), event("10-01", [dom, sha])], [], now=now)["items"]
+    assert {i["type"] for i in items} == {"domain", "sha256"}           # IP는 21일 지나 빠짐
+    assert next(i for i in items if i["type"] == "sha256")["dates"] == ["2026-11-20", "2026-10-01"]
+    assert next(i for i in items if i["type"] == "domain")["dates"] == ["2026-11-20"]
+
+
+def test_abused_legit_sites_and_file_share_services():
+    now = datetime(2026, 12, 11, 3, 0, tzinfo=timezone.utc)
+    iocs = [{"type": "domain", "value": v, "explicit": True} for v in
+            ("doca.gov.in", "bagamati.gov.np", "hr.aiims.edu.in", "filebin.net", "trycloudflare.com",
+             "near-copper-alligator.myfilebase.com")]
+    iocs.append({"type": "url", "value": "https://filebin.net/abc123/payload.zip", "explicit": True})
+    iocs.append({"type": "url", "value": "https://sergifdhs.com/", "explicit": True})
+    event = {"fetched_at": "2026-12-10T01:00:00Z", "url": "https://research.vendor-blog.com/x",
+             "title": "Report", "ioc_article": iocs}
+    items = {i["value"]: i for i in ioc_feed.build([event], [], now=now)["items"]}
+    assert "filebin.net" not in items and "trycloudflare.com" not in items
+    assert "near-copper-alligator.myfilebase.com" in items and "https://filebin.net/abc123/payload.zip" in items
+    assert all(items[v].get("abused_legit") for v in ("doca.gov.in", "bagamati.gov.np", "hr.aiims.edu.in"))
+    assert not items["near-copper-alligator.myfilebase.com"].get("abused_legit")
+    assert "sergifdhs.com" in items and items["sergifdhs.com"]["type"] == "domain"   # 경로 없는 URL은 도메인
+
+
+def test_backfill_prune_drops_old_articles(tmp_path):
+    import ioc_backfill
+    path = tmp_path / "ioc_backfill.jsonl"
+    path.write_text('{"url":"a","fetched_at":"2026-08-01T00:00:00Z"}\n{"url":"b","fetched_at":"2026-12-01T00:00:00Z"}\n',
+                    encoding="utf-8")
+    assert ioc_backfill.prune(datetime(2026, 9, 12, tzinfo=timezone.utc), path) == 1
+    assert '"b"' in path.read_text(encoding="utf-8") and '"a"' not in path.read_text(encoding="utf-8")
