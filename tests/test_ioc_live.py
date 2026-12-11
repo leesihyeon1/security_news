@@ -195,11 +195,12 @@ def test_abused_legit_sites_and_file_share_services():
     event = {"fetched_at": "2026-12-10T01:00:00Z", "url": "https://research.vendor-blog.com/x",
              "title": "Report", "ioc_article": iocs}
     items = {i["value"]: i for i in ioc_feed.build([event], [], now=now)["items"]}
-    assert "filebin.net" not in items and "trycloudflare.com" not in items
-    assert "near-copper-alligator.myfilebase.com" in items and "https://filebin.net/abc123/payload.zip" in items
-    assert all(items[v].get("abused_legit") for v in ("doca.gov.in", "bagamati.gov.np", "hr.aiims.edu.in"))
-    assert not items["near-copper-alligator.myfilebase.com"].get("abused_legit")
-    assert "sergifdhs.com" in items and items["sergifdhs.com"]["type"] == "domain"   # 경로 없는 URL은 도메인
+    assert sorted(items) == sorted(["bagamati.gov.np", "doca.gov.in", "hr.aiims.edu.in",
+                                    "near-copper-alligator.myfilebase.com", "https://filebin.net/abc123/payload.zip",
+                                    "sergifdhs.com"])   # 서비스 도메인 자체는 빠지고, 경로 없는 URL은 도메인으로
+    assert [v for v, i in sorted(items.items()) if i.get("abused_legit")] == [
+        "bagamati.gov.np", "doca.gov.in", "hr.aiims.edu.in"]
+    assert items["sergifdhs.com"]["type"] == "domain"
 
 
 def test_backfill_prune_drops_old_articles(tmp_path):
