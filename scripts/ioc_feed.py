@@ -16,7 +16,11 @@ from live_news import KST, public_url
 
 
 FILENAME = "ioc-feed.json"
-DAYS = 30
+# 유형별 보존 기간(일). IP·URL은 공격자가 금방 바꿔 2주가 지나면 가치가 크게 떨어지고, 해시는 오래
+# 유효하다(2026-12-11). DAYS는 이벤트를 읽는 가장 긴 기간이다.
+RETENTION = {"ipv4": 14, "ipv6": 14, "url": 14, "domain": 30, "md5": 90, "sha1": 90, "sha256": 90}
+DAYS = max(RETENTION.values())
+MAX_ITEMS = 7500
 HASH_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64}
 ATTACK_ROLES = source_evidence.ATTACK_ROLES
 MAX_PER_DAY = 250
@@ -37,6 +41,15 @@ SHARED_PLATFORM_DOMAINS = {
     "discord.com", "discordapp.com", "telegram.org", "t.me", "live.com", "sharepoint.com",
     "microsoft.com", "apple.com", "cloudflare.com", "b-cdn.net",
 }
+# 파일 공유·터널 서비스. 서비스 도메인 자체는 지표가 아니다(막으면 정상 사용도 막힌다). 그 위의 특정
+# 파일 URL과 사용자별 하위 도메인(이름.trycloudflare.com)은 지표로 남는다.
+FILE_SHARE_DOMAINS = {"filebin.net", "gofile.io", "trycloudflare.com", "mediafire.com", "mega.nz", "catbox.moe",
+                      "transfer.sh", "temp.sh", "0x0.st", "file.io", "anonfiles.com", "myfilebase.com",
+                      "ngrok-free.app", "ngrok.io", "ngrok.app", "pixeldrain.com", "sendspace.com", "wetransfer.com",
+                      "files.catbox.moe", "litter.catbox.moe", "tmpfiles.org", "bashupload.com"}
+# 공격자가 해킹해 미끼·악성 파일을 올려 둔 공공·교육기관 사이트. 지표로 남기되 통째로 막으면 정상
+# 기관 접속이 끊기므로 "악용된 정상 사이트 · 차단 전 확인"으로 표시한다(실측: doca.gov.in, bagamati.gov.np).
+INSTITUTION_RE = re.compile(r"(?:^|\.)(?:gov|edu|mil)(?:\.[a-z]{2})?$|\.(?:ac|go|gob|gouv|govt|nic)\.[a-z]{2}$", re.I)
 TRACKING_DOMAINS = ("sendgrid.net", "list-manage.com", "mcusercontent.com", "mailchimp.com", "hubspotlinks.com")
 
 
@@ -74,6 +87,14 @@ def _benign_hash(kind, value):
 
 def _under(value, domains):
     return any(value == d or value.endswith("." + d) for d in domains)
+
+
+def _host(kind, value):
+    return (urlsplit(value).hostname or "") if kind == "url" else (value if kind == "domain" else "")
+
+
+def _abused_legit(kind, value):
+    return bool(INSTITUTION_RE.search(_host(kind, value).lower()))
 
 
 def _no_block(kind, value):
@@ -196,6 +217,13 @@ def indicator(row):
         return None if common_utils.is_benign_ioc(kind, value) else (kind, value)
     if kind == "url" and public_url(value):
         parts = urlsplit(value)
+        if parts.path in ("", "/") and not parts.query and not parts.fragment and parts.port in (None, 80, 443):
+            host = (parts.hostname or "").lower()
+            try:
+                ipaddress.ip_address(host)
+                return indicator({"type": "ipv4", "value": host})
+            except ValueError:
+                return indicator({"type": "domain", "value": host})
         host = parts.hostname or ""
         literal_ip = re.fullmatch(r"[0-9.]+|\[?[0-9a-f:]+\]?", host, re.I)
         if (not parts.query and not parts.fragment and not common_utils.is_benign_ioc(kind, value)
@@ -338,7 +366,8 @@ def build(events, insights, image_results=(), previous=(), now=None):
     예전에는 (날짜, 지표)마다 한 줄이라 같은 값이 여러 날짜에 반복됐다(실측: 고유 471개가 524줄).
     """
     now = now or datetime.now(timezone.utc)
-    first_day = now.astimezone(KST).date() - timedelta(days=DAYS - 1)
+    today = now.astimezone(KST).date()
+    starts = {kind: (today - timedelta(days=days - 1)).isoformat() for kind, days in RETENTION.items()}
     rows = {}
     events = list(events)
     articles = {}
@@ -350,15 +379,19 @@ def build(events, insights, image_results=(), previous=(), now=None):
     def add(item, stamp, evidence, confirmed=False, explicit=False, context=None, dates=()):
         normalized = indicator(item)
         url = source_url(evidence.get("url"))
-        if not normalized or not stamp or stamp.astimezone(KST).date() < first_day or stamp > now or not url:
+        if not normalized or not stamp or stamp > now or not url:
             return
         kind, value = normalized
+        first_day = starts.get(kind, starts["domain"])
+        if stamp.astimezone(KST).date().isoformat() < first_day:
+            return
         if _benign_hash(kind, value):
             return
         # 분명한 지표만: 네트워크 지표는 공격 역할이 밝혀졌거나 IOC 표기로 적힌 것만 받는다.
         if kind in NETWORK_KINDS and not (confirmed and evidence.get("kind") != "image") and not explicit:
             return
-        if kind == "domain" and (_shared_domain(value) or _under(value, WELL_KNOWN_DOMAINS)):
+        if kind == "domain" and (_shared_domain(value) or _under(value, WELL_KNOWN_DOMAINS)
+                                 or value.removeprefix("www.") in FILE_SHARE_DOMAINS):
             return
         if kind in ("domain", "url"):
             # Publisher links and domain references do not become indicators.
@@ -373,7 +406,7 @@ def build(events, insights, image_results=(), previous=(), now=None):
         row["first_collected_at"] = min(iso, row["first_collected_at"])
         row["last_collected_at"] = max(iso, row["last_collected_at"])
         for day in [stamp.astimezone(KST).date().isoformat(), *dates]:
-            if day >= first_day.isoformat() and day not in row["dates"]:
+            if day >= first_day and day not in row["dates"]:
                 row["dates"].append(day)
         if confirmed and evidence.get("kind") != "image":
             row["status"] = "reported"
@@ -381,6 +414,8 @@ def build(events, insights, image_results=(), previous=(), now=None):
             row["explicit"] = True
         if _no_block(kind, value):
             row["no_block"] = True
+        if _abused_legit(kind, value):
+            row["abused_legit"] = True
         context = context or {}
         for field in ("malware", "actors"):
             for name in _names(context.get(field) or []):
@@ -466,7 +501,7 @@ def build(events, insights, image_results=(), previous=(), now=None):
         row["reports"] = len({source["url"] for source in row["sources"]})
         items.append(row)
     items.sort(key=lambda row: row["last_collected_at"], reverse=True)
-    return {"timezone": "Asia/Seoul", "retention_days": DAYS, "items": items[:MAX_PER_DAY * DAYS]}
+    return {"timezone": "Asia/Seoul", "retention_days": DAYS, "retention": RETENTION, "items": items[:MAX_ITEMS]}
 
 
 def publish(data_dir, events_path=None, insights=None, now=None):
@@ -483,6 +518,12 @@ def publish(data_dir, events_path=None, insights=None, now=None):
     events = list(records(events_path or common_utils.DATA_DIR / "events.jsonl", oldest))
     payload = build(events, redis_insights() if insights is None else insights,
                     image_indicators(events, now), previous, now)
+    # 보강 결과도 보존 기간이 지난 기사는 정리한다(하루 한 번, 계속 커지지 않게).
+    try:
+        import ioc_backfill
+        ioc_backfill.prune(oldest, Path(events_path).with_name("ioc_backfill.jsonl") if events_path else None)
+    except Exception as error:
+        print("[!] IOC 보강 기록 정리 보류: {}".format(type(error).__name__))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")

@@ -33,6 +33,30 @@ EXTRA_SELECTORS = {
     "estsecurity_alyac": ".entry-content, article",
 }
 PAUSE_SECONDS = 1.0
+# 원문을 다시 읽는 기간. 해시 보존 기간(90일)까지 넓히면 수백 건을 더 받게 되므로 30일로 둔다.
+BACKFILL_DAYS = 30
+
+
+def prune(oldest, path=None):
+    """보존 기간보다 오래된 기사의 보강 결과를 지운다. 남길 줄만 다시 쓴다."""
+    path = Path(path or STORE)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    keep = []
+    for line in lines:
+        try:
+            stamp = ioc_feed.timestamp(json.loads(line).get("fetched_at"))
+        except ValueError:
+            continue
+        if stamp is None or stamp >= oldest:
+            keep.append(line)
+    if len(keep) != len(lines):
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("".join(line + "\n" for line in keep), encoding="utf-8")
+        tmp.replace(path)
+    return len(lines) - len(keep)
 
 
 def load_store(path=STORE):
@@ -80,7 +104,7 @@ def extract(event, feeds):
     }
 
 
-def run(days=ioc_feed.DAYS, limit=None, path=STORE, events_path=None, pause=PAUSE_SECONDS):
+def run(days=BACKFILL_DAYS, limit=None, path=STORE, events_path=None, pause=PAUSE_SECONDS):
     import rss_collector
 
     oldest = datetime.now(timezone.utc) - timedelta(days=days)
@@ -115,7 +139,7 @@ def main():
         if stream and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--days", type=int, default=ioc_feed.DAYS)
+    parser.add_argument("--days", type=int, default=BACKFILL_DAYS)
     parser.add_argument("--limit", type=int)
     args = parser.parse_args()
     run(days=args.days, limit=args.limit)
