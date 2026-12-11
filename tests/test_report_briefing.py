@@ -29,8 +29,9 @@ def test_article_without_cve_card_is_selected_and_public(monkeypatch):
     assert issue["sources"][0]["url"] == "https://example.test/one"
     assert "앱 권한" in issue["action"]
     assert "PRIVATE-HOST" not in json.dumps(payload["briefing"])
-    assert "PIR-SECRET" not in captured[0]
-    assert len(captured) == 1
+    # 요약 한 번 + 오늘의 보안 지식(실패 시 한 번 더). 어느 호출에도 내부 맥락이 들어가지 않는다.
+    assert all("PIR-SECRET" not in prompt and "PRIVATE-HOST" not in prompt for prompt in captured)
+    assert sum("공개 보안 대시보드의 AI 요약" in prompt for prompt in captured) == 1
 
 
 def test_duplicate_article_urls_and_same_cve_do_not_fill_top_three():
