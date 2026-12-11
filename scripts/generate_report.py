@@ -2699,7 +2699,10 @@ def refresh_public_summary(payload):
     narrative = ai_public_narrative(payload.get("period_label") or "", payload.get("stats") or {},
                                     payload.get("cards") or [], period=payload.get("period") or "daily",
                                     issues=issues)
-    return bind_briefing(payload, issues, narrative)
+    bind_briefing(payload, issues, narrative)
+    import daily_knowledge
+    daily_knowledge.attach(payload)
+    return payload
 
 
 def build_dashboard_payload(title, period, period_label, stats, narrative, highlights, cards, trend_reads,
