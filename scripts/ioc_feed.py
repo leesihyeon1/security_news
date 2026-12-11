@@ -94,7 +94,18 @@ def _host(kind, value):
 
 
 def _abused_legit(kind, value):
-    return bool(INSTITUTION_RE.search(_host(kind, value).lower()))
+    # 도메인만 표시한다. 특정 파일 URL은 그대로 막아도 기관 접속이 끊기지 않는다.
+    return kind == "domain" and bool(INSTITUTION_RE.search(value.lower()))
+
+
+# 국가 도메인 아래의 공용 접미사(gov.in, co.kr). 그 자체는 지표가 아니다(실측: gov.in, edu.in이 실렸다).
+PUBLIC_SECOND_LEVEL = {"gov", "edu", "mil", "ac", "co", "com", "net", "org", "go", "or", "ne", "gob", "gouv",
+                       "govt", "nic", "res", "sch", "biz", "info", "int", "ltd", "plc", "me", "re", "pe", "gen"}
+
+
+def _public_suffix(host):
+    labels = host.lower().split(".")
+    return len(labels) == 2 and len(labels[1]) == 2 and labels[0] in PUBLIC_SECOND_LEVEL
 
 
 def _no_block(kind, value):
@@ -212,7 +223,7 @@ def indicator(row):
     if kind == "domain":
         value = value.lower().rstrip(".")
         if (not source_evidence.REPORT_HOST_RE.fullmatch(value) or value.endswith((".local", ".internal", ".test", ".example"))
-                or not _real_tld(value)):
+                or not _real_tld(value) or _public_suffix(value)):
             return None
         return None if common_utils.is_benign_ioc(kind, value) else (kind, value)
     if kind == "url" and public_url(value):

@@ -210,3 +210,13 @@ def test_backfill_prune_drops_old_articles(tmp_path):
                     encoding="utf-8")
     assert ioc_backfill.prune(datetime(2026, 9, 12, tzinfo=timezone.utc), path) == 1
     assert '"b"' in path.read_text(encoding="utf-8") and '"a"' not in path.read_text(encoding="utf-8")
+
+
+def test_public_suffixes_are_not_indicators_and_abused_flag_is_domain_only():
+    for value in ("gov.in", "edu.in", "co.kr", "ac.jp"):
+        assert ioc_feed.indicator({"type": "domain", "value": value}) is None, value
+    assert ioc_feed.indicator({"type": "domain", "value": "co.uk"}) is None
+    assert ioc_feed.indicator({"type": "domain", "value": "evil.co.kr"}) == ("domain", "evil.co.kr")
+    assert ioc_feed.indicator({"type": "domain", "value": "ok.ru"}) == ("domain", "ok.ru")
+    assert ioc_feed._abused_legit("domain", "doca.gov.in")
+    assert not ioc_feed._abused_legit("url", "https://doca.gov.in/Reimbursement%20Plan.zip")
