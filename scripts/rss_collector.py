@@ -32,11 +32,12 @@ from email.utils import parsedate_to_datetime
 import requests
 from bs4 import BeautifulSoup
 
+import bleeping_news
 import common_utils
 import feed_health
 import ioc_feed
 import ioc_image_ocr
-from live_news import article_image
+from live_news import article_image, utc_timestamp
 
 # Windows 콘솔(cp949)에서 기사 제목의 특수문자(— 등) 출력이 죽지 않도록 UTF-8로 강제
 for stream in (sys.stdout, sys.stderr):
@@ -143,6 +144,7 @@ def fetch_feed_items(feed):
     resp.raise_for_status()
     soup = BeautifulSoup(resp.content, "xml")
     suffix = feed.get("strip_title_suffix") or ""
+    bleeping = feed["name"] == bleeping_news.SOURCE
 
     items = []
     for item in soup.find_all("item"):
@@ -151,6 +153,11 @@ def fetch_feed_items(feed):
         title = _strip_suffix(common_utils.clean_text(item_text(item, "title")), suffix)
         if not (link or guid) or not title:
             continue
+        if bleeping:
+            source = item.find("source")
+            publisher = str(source.get("url") or "") if source is not None else ""
+            if not bleeping_news.is_article(title, link or guid, publisher):
+                continue
         items.append(
             {
                 "id": guid or link,
@@ -162,12 +169,16 @@ def fetch_feed_items(feed):
                 "pub_date": item_text(item, "pubDate"),
                 # Google News RSS images can be its generic sharing artwork, not the
                 # BleepingComputer article photo. Let the dashboard use category art.
-                "image_url": "" if feed["name"] == "bleepingcomputer" else (
+                "image_url": "" if bleeping else (
                     article_image(item, link or guid) or article_image(
                         item_text(item, "encoded") or item_text(item, "description"), link or guid)),
             }
         )
     if items:
+        if bleeping:
+            # Google News orders search results by relevance. The collection cap
+            # should apply after selecting the newest editorial articles.
+            items.sort(key=lambda article: utc_timestamp(parse_rss_datetime(article["pub_date"])), reverse=True)
         return items
 
     # Atom 피드 폴백 (<entry> 기반 — Google 보안 블로그 등)

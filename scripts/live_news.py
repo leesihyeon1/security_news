@@ -75,6 +75,7 @@ def utc_timestamp(value, source=""):
 
 
 def public_article(event):
+    import bleeping_news
     import common_utils
 
     source = event.get("source") or ""
@@ -83,6 +84,8 @@ def public_article(event):
     collected = utc_timestamp(event.get("fetched_at"))
     published = utc_timestamp(event.get("published_at"), source)
     if source in common_utils.NON_NEWS_SOURCES or not url or not title or not (published or collected):
+        return None
+    if source == bleeping_news.SOURCE and not bleeping_news.is_article(title, url):
         return None
     # An invalid future publisher timestamp must not pin an article at the top.
     if published and collected and published > utc_timestamp(
