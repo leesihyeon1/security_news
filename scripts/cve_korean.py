@@ -16,6 +16,7 @@ import re
 import common_utils
 
 TOP_ITEMS = 15
+BATCH_SIZE = 8
 NAMED_ITEMS = 15
 CACHE_LIMIT = 3000
 CACHE_PATH = common_utils.STATE_DIR / "cve-korean.json"
@@ -141,11 +142,13 @@ def enrich(items, events, *, limit=TOP_ITEMS, llm=None, cache_path=None):
             item.update(cache[key])
             continue
         pending.append((item, key, source))
-    if pending:
-        llm = llm or (lambda prompt: common_utils.llm_generate(prompt, timeout=180, json_format=True,
-                                                              nvidia_max_attempts=1))
+    llm = llm or (lambda prompt: common_utils.llm_generate(prompt, timeout=180, json_format=True,
+                                                          nvidia_max_attempts=1))
+    # 한 번에 너무 많이 보내면 답이 출력 한도에서 잘려 JSON이 깨진다(실측: 주간 30건). 나눠 보낸다.
+    for start in range(0, len(pending), BATCH_SIZE):
+        batch = pending[start:start + BATCH_SIZE]
         payload = [{"cve": item["cve"], "products": (item.get("products") or [])[:3], "text": source}
-                   for item, _, source in pending]
+                   for item, _, source in batch]
         try:
             answer = json.loads(llm(PROMPT + json.dumps(payload, ensure_ascii=False)) or "{}")
             results = {str(row.get("cve", "")).upper(): row for row in answer.get("items", []) if isinstance(row, dict)}
@@ -155,10 +158,11 @@ def enrich(items, events, *, limit=TOP_ITEMS, llm=None, cache_path=None):
         except Exception as error:
             print("[-] CVE 한국어 정리 실패: {}".format(type(error).__name__))
             results = {}
-        for item, key, source in pending:
+        for item, key, source in batch:
             result = results.get(item["cve"])
             if result and not problem(result, source):
                 cache[key] = {"title": _clean(result["title"]), "summary": _clean(result["summary"])}
                 item.update(cache[key])
+    if pending:
         _save_cache(cache_path, cache)
     return sum(1 for item in top if not _needs(item))
