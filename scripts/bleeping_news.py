@@ -19,6 +19,17 @@ NON_ARTICLE_TITLE = re.compile(
 )
 
 
+# BleepingComputer의 할인 광고(/offer/deals/)도 구글 뉴스에는 같은 사이트 기사로 올라온다(출처 URL이
+# 사이트 첫 화면이라 경로로는 못 거른다). 제목의 판매가·할인 표현으로 거른다. 금액 뒤에 million·billion·k가
+# 붙으면 피해액·몸값 같은 기사 수치라 광고로 보지 않는다(실측 735개 제목 중 54건이 걸렸고 모두 광고였다).
+DEAL_TITLE = re.compile(
+    r"\$\d{1,3}(?:\.\d{2})?(?![\d,.])(?!\s*(?:[mbk]\b|million|billion|thousand|trillion|bn\b))"
+    r"|\b\d{1,2}% off\b|\blifetime (?:license|subscription|access|plan|deal)\b|\bstacksocial\b"
+    r"|\b(?:black friday|cyber monday|prime day|holiday) (?:deal|price|sale)s?\b",
+    re.IGNORECASE,
+)
+
+
 def _parts(url):
     try:
         parts = urlsplit(url or "")
@@ -29,7 +40,8 @@ def _parts(url):
 
 def is_article(title, url, publisher_url=None):
     """Use the news-only query for opaque Google links, with a title/host guard."""
-    if NON_ARTICLE_TITLE.search(" ".join((title or "").split())):
+    title = " ".join((title or "").split())
+    if NON_ARTICLE_TITLE.search(title) or DEAL_TITLE.search(title):
         return False
     link = _parts(url)
     if not link:

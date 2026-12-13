@@ -122,8 +122,9 @@ def load_state():
     return common_utils.load_json_state(STATE_FILE, lambda: {"sent_ids": []})
 
 
-def save_state(sent_ids):
-    common_utils.save_json_state(STATE_FILE, {"sent_ids": sent_ids}, max_items=MAX_STORED_SENT_IDS, keys_to_trim=["sent_ids"])
+def save_state(state):
+    # enrich_attempts(분석 실패 재시도 횟수)도 함께 저장한다 — sent_ids만 쓰면 다른 키가 지워진다.
+    common_utils.save_json_state(STATE_FILE, state, max_items=MAX_STORED_SENT_IDS, keys_to_trim=["sent_ids"])
 
 
 def article_id(item):
@@ -383,6 +384,23 @@ def main():
             cves=news["extracted_cves"], reliability=BOANNEWS_RELIABILITY,
         )
 
+    # AI 분석이 실패한 기사는 알림·적재·발송 기록을 모두 미뤄 다음 실행에서 다시 분석한다
+    # (보내지 않은 기사로 남으므로 다음 실행에서 신규 기사로 다시 잡힌다).
+    new_articles, deferred, attempts = common_utils.defer_failed_enrichment(
+        new_articles, state.get("enrich_attempts"))
+    for news in deferred:
+        print("[*] AI 분석 실패 — 다음 실행에서 다시 분석합니다: {}".format(news["title"][:50]))
+    for news in new_articles:
+        if news.get("enrichment_failed_attempts"):
+            print("[-] AI 분석 {}회 실패 — 분석 없이 적재합니다: {}".format(
+                news["enrichment_failed_attempts"], news["title"][:50]))
+    if attempts != (state.get("enrich_attempts") or {}):
+        state["enrich_attempts"] = attempts
+        save_state(state)
+    if not new_articles:
+        print("처리할 기사가 없습니다(전부 재시도 대기).")
+        return
+
     # 크로스소스 클러스터링(교차 보도 가점 / 중복 알림 억제) + 중요도 알림 게이트.
     # 임계값 미달·중복 기사도 이벤트로는 적재되어 일간 리포트에서 다룬다.
     for news in new_articles:
@@ -469,8 +487,8 @@ def main():
         )
     common_utils.append_events(unified_events)
 
-    updated_sent_ids = state["sent_ids"] + [article["id"] for article in new_articles]
-    save_state(updated_sent_ids)
+    state["sent_ids"] = state["sent_ids"] + [article["id"] for article in new_articles]
+    save_state(state)
 
     print("처리 완료: 신규 기사 {}건 (알림 {}건, 리포트만 {}건)".format(
         len(new_articles), len(alert_articles), len(new_articles) - len(alert_articles)

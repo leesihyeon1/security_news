@@ -217,7 +217,9 @@ def write_snapshot(path, rows=None):
                                  ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
-def publish_rows(rows, client=None):
+def publish_rows(rows, client=None, prune=False):
+    """Write rows to the live feed. prune=True also drops feed entries that are no longer in rows
+    (for a full republish after a filter change, e.g. ads that are now rejected)."""
     if not rows:
         return 0
     owned = client is None
@@ -229,7 +231,14 @@ def publish_rows(rows, client=None):
         client = redis.from_url(url, decode_responses=True, socket_connect_timeout=2,
                                 socket_timeout=3, retry_on_timeout=False)
     try:
+        stale = []
+        if prune:
+            keep = {row["ref"] for row in rows}
+            stale = [ref for ref in client.zrange(INDEX_KEY, 0, -1) if ref not in keep]
         pipe = client.pipeline(transaction=True)
+        if stale:
+            pipe.zrem(INDEX_KEY, *stale)
+            pipe.delete(*[ITEM_PREFIX + ref for ref in stale])
         for row in rows:
             stamp = row["published_at"] or row["collected_at"]
             score = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
@@ -265,7 +274,7 @@ def main():
     if args.snapshot:
         write_snapshot(args.snapshot, rows)
     if args.publish:
-        print("Published {} articles".format(publish_rows(rows)))
+        print("Published {} articles".format(publish_rows(rows, prune=True)))
     print("Latest feed: {} articles".format(len(rows)))
 
 
