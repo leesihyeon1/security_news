@@ -10,7 +10,7 @@ KEV에는 하나도 오르지 않았고, 세 번째 매체가 나오기까지 2~
 
   · 이름 붙은 취약점: ○○2Shell·○○4Shell·○○2Root 등 — 원격 실행·인증 우회 맥락이 있을 때
   · 국내 매체의 [긴급]·[속보] 취약점 기사
-  · CISA KEV 신규 등재
+  · 벤더가 확인한 실제 악용 또는 CISA KEV 신규 등재
   · 24시간 안에 매체 3곳 이상 보도
 
 같은 사건은 이름 → CVE 순으로 묶는다(PHP2Shell 기사 126건이 카드 하나가 된다). 사내 자산
@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 
 import common_utils
@@ -56,6 +57,7 @@ HEADLINE_RE = re.compile(r"CVE-\d{4}-\d{4,7}|악용|제로데이|원격\s*코드
                          r"vulnerab|flaw|bug", re.I)
 LOW_TRUST_SOURCES = {"reddit_netsec", "reddit_cybersecurity", "reddit_reverseengineering", "reddit_asknetsec"}
 KEV_URL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+VENDOR_ADVISORIES_FILE = common_utils.ASSETS_DIR / "cve-breaking-advisories.json"
 
 
 def _now():
@@ -122,7 +124,7 @@ def _urgent(event):
     return bool(URGENT_TAG_RE.search(event.get("title") or "")) and bool(VULN_RE.search(_text(event)))
 
 
-def _group_events(news):
+def _group_events(news, separate_cves=()):
     """같은 사건을 묶는다. 한 기사에 함께 나온 이름·CVE는 같은 사건으로 보고 합친다.
 
     실측(재현): 이름 없는 기사가 CVE로만 묶이면 "NGINX2Root"와 "CVE-2026-123007"이 따로
@@ -150,6 +152,7 @@ def _group_events(news):
         cves = _cves(event)
         if found:
             cves = {cve.upper() for cve in CVE_RE.findall(event.get("title") or "")}
+        cves = cves.difference(separate_cves)
         links = names + (["cve:" + cve for cve in sorted(cves)] if len(cves) <= MAX_CVES_FOR_LINK else [])
         if not links:
             continue
@@ -167,6 +170,23 @@ def _group_events(news):
             elif kind == "cve":
                 group["cves"].add(value)
     return list(groups.values())
+
+
+def _action_groups(news, confirmations):
+    if not confirmations:
+        return _group_events(news)
+    # 벤더가 확인한 각각의 CVE를 따로 유지한다. 비교 기사는 두 카드를 합치거나 양쪽 매체 수를 늘리지 않는다.
+    by_cve = {cve: {"names": [], "cves": {cve}, "events": [], "confirmation": event}
+              for cve, event in confirmations.items()}
+    other_news = []
+    for event in news:
+        title_cves = {value.upper() for value in CVE_RE.findall(event["title"])}
+        cves = title_cves or _cves(event)
+        if not cves.intersection(by_cve):
+            other_news.append(event)
+        elif len(cves) == 1 and (title_cves or HEADLINE_RE.search(event["title"])):
+            by_cve[next(iter(cves))]["events"].append(event)
+    return list(by_cve.values()) + _group_events(other_news, separate_cves=by_cve)
 
 
 def _label_cve(group):
@@ -193,7 +213,7 @@ def _lead(events_in, keys):
 def build(events, now=None):
     """수집된 이벤트로 CVE 속보 묶음을 만든다. 순수 함수 — 과거 데이터 재현에도 쓴다."""
     now = now or _now()
-    news, kev = [], {}
+    news, kev, confirmations = [], {}, {}
     for event in events:
         at = _time(event)
         if at is None or at > now + timedelta(minutes=10) or at < now - timedelta(days=MAX_AGE_DAYS):
@@ -203,6 +223,14 @@ def build(events, now=None):
             for cve in _cves(event):
                 kev.setdefault(cve, dict(event, _at=at))
             continue
+        if (source == "msrc" and event.get("vendor_exploited") is True
+                and event.get("title") and live_news.public_url(event.get("url"))):
+            cves = {str(value).upper() for value in event.get("cves") or [] if CVE_RE.fullmatch(str(value))}
+            if len(cves) == 1:
+                cve = next(iter(cves))
+                if cve not in confirmations or at > confirmations[cve]["_at"]:
+                    confirmations[cve] = dict(event, _at=at)
+            continue
         if source in common_utils.NON_NEWS_SOURCES:
             continue
         if not live_news.public_url(event.get("url")) or not event.get("title"):
@@ -210,18 +238,22 @@ def build(events, now=None):
         news.append(dict(event, _at=at))
 
     items = []
-    for group in _group_events(news):
+    for group in _action_groups(news, confirmations):
         events_in = group["events"]
-        first = events_in[0]["_at"]
-        last = max(event["_at"] for event in events_in)
+        confirmation = group.get("confirmation")
+        dates = [event["_at"] for event in events_in]
+        if confirmation:
+            dates.append(confirmation["_at"])
+        first, last = min(dates), max(dates)
         if last < now - timedelta(hours=SHOW_HOURS):
             continue
         outlets = list(dict.fromkeys(event.get("source") for event in events_in))
-        early = {event.get("source") for event in events_in if event["_at"] <= first + timedelta(hours=OUTLET_WINDOW_HOURS)}
         recent = {event.get("source") for event in events_in if event["_at"] >= now - timedelta(hours=6)}
         kev_cves = sorted(cve for cve in group["cves"] if cve in kev)
         urgent = any(_urgent(event) for event in events_in)
         signals = []
+        if confirmation:
+            signals.append("vendor")
         if group["names"]:
             signals.append("named")
         if urgent:
@@ -241,9 +273,15 @@ def build(events, now=None):
         if not signals:
             continue
         names = [_display_name(name, events_in) for name in group["names"]]
-        label = names[0] if names else (kev_cves[0] if kev_cves and not group["names"] and len(kev_cves) == 1
-                                         else _label_cve(group))
-        lead = _lead(events_in, names + [label] + kev_cves)
+        if confirmation:
+            label = next(iter(group["cves"]))
+        elif names:
+            label = names[0]
+        elif len(kev_cves) == 1:
+            label = kev_cves[0]
+        else:
+            label = _label_cve(group)
+        lead = confirmation or _lead(events_in, names + [label] + kev_cves)
         lead_title = (lead.get("title") or "").lower()
         kev_lead = None
         # KEV로만 걸렸는데 그 CVE를 제목에 단 기사가 없으면(배경으로만 언급) KEV 항목을 대표로 쓴다.
@@ -254,9 +292,13 @@ def build(events, now=None):
             kev_lead = kev[label]
         cves = sorted(group["cves"], key=lambda cve: (cve != label, -int(cve.split("-")[1]), cve))
         article = {} if kev_lead else (live_news.public_article(lead) or {})
+        title = kev_lead.get("title") if kev_lead else article.get("title") or str(lead.get("title"))
+        if confirmation:
+            title = "[실제 악용 확인] " + title
+        ref_key = label if confirmation else events_in[0].get("id") or events_in[0].get("url")
         items.append({
-            "ref": hashlib.sha256(("cve:" + str(events_in[0].get("id") or events_in[0].get("url"))).encode()).hexdigest()[:12],
-            "title": (kev_lead.get("title") if kev_lead else article.get("title") or str(lead.get("title")))[:300],
+            "ref": hashlib.sha256(("cve:" + str(ref_key)).encode()).hexdigest()[:12],
+            "title": title[:300],
             "url": KEV_URL if kev_lead else (article.get("url") or live_news.public_url(lead.get("url"))),
             "source_label": "CISA KEV" if kev_lead else common_utils.source_label(lead.get("source") or ""),
             "image_url": article.get("image_url") or "", "source_image": article.get("source_image") or "",
@@ -267,9 +309,11 @@ def build(events, now=None):
             "outlet_names": [common_utils.source_label(name) for name in outlets[:6]],
             "articles": len(events_in),
         })
-    # 새 사건이 위로. 같은 시각이면 신호가 강한 쪽(KEV·이름 붙은 취약점)을 앞에 둔다.
-    weight = {"kev": 3, "named": 2, "urgent": 1, "outlets": 1}
-    items.sort(key=lambda item: (item["first_at"], sum(weight[s] for s in item["signals"])), reverse=True)
+    # 실제 악용을 확인한 항목과 KEV를 먼저 배치한다. 다른 후보는 첫 보도 시각으로 정렬한다.
+    weight = {"named": 2, "urgent": 1, "outlets": 1}
+    items.sort(key=lambda item: ("vendor" in item["signals"], item["kev"],
+                                item["last_at"] if "vendor" in item["signals"] or item["kev"] else item["first_at"],
+                                sum(weight.get(signal, 0) for signal in item["signals"])), reverse=True)
     return {"version": 1, "updated_at": _iso(now), "show_hours": SHOW_HOURS, "items": items[:MAX_ITEMS]}
 
 
@@ -286,6 +330,15 @@ def load_events(path=None, days=MAX_AGE_DAYS + 1):
             break
         events.append(event)
     return events
+
+
+def load_vendor_advisories():
+    try:
+        with VENDOR_ADVISORIES_FILE.open(encoding="utf-8") as handle:
+            return [dict(advisory, source="msrc", vendor_exploited=True) for advisory in json.load(handle)]
+    except (OSError, ValueError, TypeError) as error:
+        print("[cve-breaking] Microsoft advisories unavailable ({})".format(type(error).__name__), file=sys.stderr)
+        return []
 
 
 def publish(payload, client=None):
@@ -306,7 +359,7 @@ def publish(payload, client=None):
 
 
 def refresh(client=None, now=None):
-    payload = build(load_events(), now=now)
+    payload = build(load_events() + load_vendor_advisories(), now=now)
     try:
         published = publish(payload, client=client)
     except Exception as error:
@@ -322,7 +375,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Print the payload without publishing")
     args = parser.parse_args()
     if args.dry_run:
-        print(json.dumps(build(load_events()), ensure_ascii=False, indent=2))
+        print(json.dumps(build(load_events() + load_vendor_advisories()), ensure_ascii=False, indent=2))
     else:
         refresh()
 
