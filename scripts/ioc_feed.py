@@ -69,6 +69,16 @@ BENIGN_HASHES = {
     "aad3b435b51404eeaad3b435b51404ee",                                   # 빈 비밀번호 LM
     "31d6cfe0d16ae931b73c59d7e0c089c0",                                   # 빈 비밀번호 NTLM
 }
+# Already persisted as MD5 before the extractor could recognize YARA hex strings.
+# Scope the correction to the verified source so independent evidence is preserved.
+YARA_FALSE_POSITIVES = {
+    ("cloud.google.com", "/blog/topics/threat-intelligence/"
+     "from-edge-appliances-to-fileless-windows-residency-plume-castle-deploys-flashhill-bootkit-and-coldstart-memory-only-framework"): {
+        "0000011308110611081620004001006f",
+        "00000a13061204110520000200001106",
+        "a21318110a061f0d9a201c010000147e",
+    },
+}
 # 사칭 대상이 되는 대형 서비스 — 기사가 IOC 표기로 적어도 그 서비스 도메인 자체는 지표가 아니다.
 WELL_KNOWN_DOMAINS = ("claude.com", "claude.ai", "anthropic.com", "openai.com", "chatgpt.com", "amazon.com",
                       "paypal.com", "adobe.com", "zoom.us", "slack.com", "notion.so", "facebook.com",
@@ -398,6 +408,10 @@ def build(events, insights, image_results=(), previous=(), now=None):
             return
         if _benign_hash(kind, value):
             return
+        if kind == "md5":
+            source = urlsplit(url)
+            if value in YARA_FALSE_POSITIVES.get((source.hostname, source.path.rstrip("/")), ()):
+                return
         # 분명한 지표만: 네트워크 지표는 공격 역할이 밝혀졌거나 IOC 표기로 적힌 것만 받는다.
         if kind in NETWORK_KINDS and not (confirmed and evidence.get("kind") != "image") and not explicit:
             return
