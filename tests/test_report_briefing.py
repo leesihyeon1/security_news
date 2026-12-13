@@ -2,7 +2,7 @@ import json
 
 import common_utils
 import generate_report
-from report_briefing import bind_briefing, narrative_problem, select_issues
+from report_briefing import bind_briefing, narrative_problem, parse_narrative, select_issues
 
 
 def article(ref="one", **extra):
@@ -40,6 +40,34 @@ def test_duplicate_article_urls_and_same_cve_do_not_fill_top_three():
             article("c", summary="CVE-2026-12345의 공격 후속 보도입니다."),
             article("d", summary="서로 다른 공격 캠페인입니다.")]
     assert [row["ref"] for row in select_issues([], rows)] == ["a", "d"]
+
+
+def test_overview_uses_every_selected_issue_and_keeps_its_cves(monkeypatch):
+    narrative = (
+        "[총평]\n보안 점검이 필요합니다.\n\n"
+        "[핵심 위협 TOP 3]\n"
+        "1. **Orion 서버 취약점 악용** CVE-2026-10001의 악용이 확인됐습니다. 패치가 제공됐습니다.\n"
+        "2. **한빛기관 개인정보 유출** 위탁업체 서버 침해로 약 4만 명이 영향을 받았습니다.\n"
+        "3. **체코 내무부 사이버공격** 여권과 신분증 업무가 일시 중단됐습니다.\n\n"
+        "[권고 조치]\n1. Orion 서버에 보안 업데이트를 적용합니다.\n"
+        "2. 위탁업체의 접근 로그를 점검합니다.\n3. 대민 업무 복구 절차를 점검합니다."
+    )
+    monkeypatch.setattr(common_utils, "llm_generate", lambda *args, **kwargs: narrative)
+    cards = [{"cve": "CVE-2026-10001 / CVE-2026-10002", "summary": "Orion CVE-2026-10001 관련 보도", "level": "P1"}]
+    articles = [
+        article("leak", title="한빛기관 개인정보 유출", level="P2", category="개인정보유출"),
+        article("outage", title="체코 내무부 사이버공격", level="P2", category="침해사고", summary="여권 발급 업무가 중단됐습니다."),
+    ]
+    issues = select_issues(cards, articles)
+    result = generate_report.ai_public_narrative("오늘", {"total": 3}, cards, issues=issues)
+    payload = bind_briefing({}, issues, result)
+    lines = payload["briefing"]["overview"].splitlines()
+    assert len(lines) == 3 and all(line.startswith("- **") for line in lines)
+    assert "Orion" in lines[0] and all(lines[0].count(cve) == 1 for cve in issues[0]["cves"])
+    assert issues[0]["cves"] == ["CVE-2026-10001", "CVE-2026-10002"]
+    assert "한빛기관" in lines[1] and "4만 명" in lines[1]
+    assert "체코 내무부" in lines[2] and "여권과 신분증" in lines[2]
+    assert parse_narrative(result)["actions"] == parse_narrative(narrative)["actions"]
 
 
 def test_p1_non_cve_campaign_is_not_crowded_out_by_cards():
