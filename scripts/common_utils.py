@@ -600,6 +600,10 @@ HXXP_URL_RE = re.compile(r"\bhxxps?://[^\s\"'<>]+", re.IGNORECASE)
 # 쓴 것뿐이다. 그래서 마지막 조각이 확장자면 그대로 둔다.
 HASH_TAIL_RE = re.compile(r"(?:\.[A-Za-z0-9-]+)+", re.ASCII)
 HASH_LEAD_RE = re.compile(r"[A-Za-z0-9-]\.$", re.ASCII)
+# A YARA hex string may contain runs of 32, 40 or 64 hex characters between
+# wildcards. Strip just the byte pattern so hash metadata and IOC tables survive.
+YARA_HEX_STRING_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\s*=\s*"
+                                r"\{[\da-f\s?~\[\]()|\-]+\}", re.I | re.ASCII)
 FILE_EXTENSIONS = {
     "7z", "apk", "bat", "bin", "cab", "cmd", "dat", "dll", "dmg", "doc", "docx",
     "exe", "gz", "hta", "img", "iso", "jar", "js", "lnk", "log", "msi", "pdf",
@@ -713,9 +717,10 @@ def extract_iocs(*texts, limit=50):
                 add("domain", match.replace("[.]", "."))
 
         refanged = text.replace("[.]", ".")
+        hash_text = YARA_HEX_STRING_RE.sub(" ", refanged)
         for pattern, ioc_type in ((SHA256_RE, "sha256"), (SHA1_RE, "sha1"), (MD5_RE, "md5")):
-            for match in pattern.finditer(refanged):
-                if _is_hostname_label(refanged, match.start(), match.end()):
+            for match in pattern.finditer(hash_text):
+                if _is_hostname_label(hash_text, match.start(), match.end()):
                     continue
                 add(ioc_type, match.group(0).lower())
         for match in IPV4_RE.findall(refanged):
