@@ -160,3 +160,64 @@ def test_notice_revisions_listed_only_in_history_buttons_are_read():
     row, = security_guidance.parse_law("critical-assessment", markup, "2026-12-13")
     assert (row["published_at"], row["effective_at"], row["version_state"]) == ("2025-12-24", "2025-12-24", "active")
     assert row["agency"] == "과학기술정보통신부"
+
+
+def _alert(number, title="Palo Alto Networks 제품 보안 업데이트 권고"):
+    return {"id": f"krcert-alert:{number}", "source": "krcert-alert", "kind": "advisory", "title": title,
+            "published_at": "2026-12-11"}
+
+
+def test_security_notice_fixing_a_kev_cve_is_urgent_even_if_split_across_sections():
+    items = [_alert(1), _alert(2, "Citrix 제품 보안 업데이트 권고"), _alert(3, "제품 취약점 실제 악용 확인")]
+    documents = {
+        # 원문 근거는 700자씩 잘리므로 CVE 번호가 두 조각으로 나뉘어 저장된다.
+        "krcert-alert:1": {"sections": [{"text": "취약점 CVE-2026-03"}, {"text": "42 외 CVE-2026-1111"}]},
+        "krcert-alert:2": {"sections": [{"text": "CVE-2026-2222 해결"}]},
+        "krcert-alert:3": {"sections": []},
+    }
+    kev = {"CVE-2026-0342": {}, "CVE-2026-9999": {}}
+    first, routine, titled = security_guidance.mark_exploited(items, documents, kev)
+    assert (first["kind"], first["exploited_cves"]) == ("urgent", ["CVE-2026-0342"])
+    assert routine["kind"] == "advisory" and "exploited_cves" not in routine
+    assert titled["kind"] == "urgent" and "exploited_cves" not in titled
+
+
+def test_missing_kev_or_notice_body_keeps_the_previous_urgent_judgement():
+    previous = [{**_alert(1), "kind": "urgent", "exploited_cves": ["CVE-2026-0342"]}]
+    documents = {"krcert-alert:1": {"sections": [{"text": "CVE-2026-0342"}]}}
+    row, = security_guidance.mark_exploited([_alert(1)], documents, {}, previous)
+    assert (row["kind"], row["exploited_cves"]) == ("urgent", ["CVE-2026-0342"])
+    row, = security_guidance.mark_exploited([_alert(1)], {}, {"CVE-2026-0342": {}}, previous)
+    assert row["kind"] == "urgent"
+
+
+def test_publication_marks_kev_notices_and_skips_kev_without_notices(tmp_path):
+    now = datetime(2026, 12, 11, 1, tzinfo=timezone.utc)
+
+    def collect(source, today):
+        return [_alert(1)] if source == "krcert-alert" else []
+
+    def evidence(*args):
+        return {"krcert-alert:1": {"sections": [{"text": "CVE-2026-0342"}]}}
+
+    payload = security_guidance.publish(tmp_path, now=now, collect=collect, publish_evidence=evidence,
+                                        load_kev=lambda: {"CVE-2026-0342": {}})
+    row, = payload["items"]
+    assert (row["kind"], row["exploited_cves"]) == ("urgent", ["CVE-2026-0342"])
+
+    def no_alerts(source, today):
+        return [{"id": "kisa:1", "source": "kisa", "published_at": "2026-12-11"}] if source == "kisa" else []
+
+    def unexpected():
+        raise AssertionError("KEV is only needed for security notices")
+
+    security_guidance.publish(tmp_path / "other", now=now, collect=no_alerts, publish_evidence=evidence,
+                              load_kev=unexpected)
+
+
+def test_evidence_reads_a_full_day_of_security_notices(tmp_path, monkeypatch):
+    rows = [{**_alert(number), "url": f"https://www.krcert.or.kr/{number}"} for number in range(10)]
+    read = []
+    monkeypatch.setattr(compliance_evidence, "_one", lambda row: read.append(row["id"]) or {})
+    compliance_evidence.publish(tmp_path, rows, {})
+    assert len(read) == 8

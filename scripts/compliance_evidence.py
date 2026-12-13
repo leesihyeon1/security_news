@@ -34,6 +34,9 @@ BODY = {
     "lawmaking": ".detailContent",
     "kisa": ".board-view, .board_view, .view-contents, .view_contents, .view-content",
 }
+# 보호나라 보안공지는 하루 5건 넘게 올라오는 날이 있다(2026-12-10·11). 긴급 판정이 본문의 CVE를 읽으므로
+# 그날 올라온 공지를 그날 모두 읽는다.
+DETAILS_PER_RUN = {"krcert-alert": 8}
 
 
 def read_public(url, max_size):
@@ -230,8 +233,8 @@ def publish(data_dir, rows, law_urls):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = [pool.submit(collect_revisions, source, versions) for source, versions in grouped.items()]
-        for group in candidates.values():
-            for row in group[:4]:
+        for source, group in candidates.items():
+            for row in group[:DETAILS_PER_RUN.get(source, 4)]:
                 jobs.append(pool.submit(_one, row))
         for job in jobs:
             try:
