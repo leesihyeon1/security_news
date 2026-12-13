@@ -3,7 +3,7 @@
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
@@ -44,7 +44,23 @@ LAW_SOURCES = {
     "ai-act": ("인공지능 발전과 신뢰 기반 조성 등에 관한 기본법", "AI·데이터", "/lsRvsDocListP.do?lsId=014820"),
     "ai-decree": ("인공지능 발전과 신뢰 기반 조성 등에 관한 기본법 시행령", "AI·데이터", "/lsRvsDocListP.do?lsId=015032"),
     "software-act": ("소프트웨어 진흥법", "공급망", "/lsRvsDocListP.do?lsId=000751"),
+    # 의무의 세부 기준은 대부분 시행령·고시에 있다. ISMS 의무 대상, 기반시설 지정·평가, 영향평가가 여기서 정해진다.
+    "network-decree": ("정보통신망 이용촉진 및 정보보호 등에 관한 법률 시행령", "사고 대응", "/lsRvsDocListP.do?lsId=004797"),
+    "critical-decree": ("정보통신기반 보호법 시행령", "기반시설", "/lsRvsDocListP.do?lsId=009225"),
+    "critical-assessment": ("주요정보통신기반시설 취약점 분석·평가 기준", "기반시설",
+                            "/LSW/admRulLsInfoP.do?admRulId=2041446&efYd=0"),
+    "finance-decree": ("전자금융거래법 시행령", "금융", "/lsRvsDocListP.do?lsId=010366"),
+    "privacy-impact": ("개인정보 영향평가에 관한 고시", "개인정보", "/LSW/admRulLsInfoP.do?admRulId=73485&efYd=0"),
 }
+# 국민참여입법센터는 모든 부처의 입법예고·행정예고를 한곳에 모은다. 부처 게시판 세 곳만 볼 때는 정보통신망법
+# 시행령(2026년 7·8월)과 전자금융거래법 시행령(6월) 입법예고를 놓쳤다. 제목 일부로 검색한 뒤, 위에서 추적하는
+# 법령·고시 이름이 제목에 든 예고만 남긴다. 부처 직제나 다른 분야 법령은 이 조건에서 빠진다.
+LAWMAKING_ROOT = "https://opinion.lawmaking.go.kr"
+LAWMAKING_BOARDS = {"ogLmPp": "lsNm", "admpp": "admRulNm"}
+LAWMAKING_TERMS = ("개인정보", "정보통신망", "위치정보", "클라우드컴퓨팅", "정보보호", "정보통신기반", "전자금융",
+                   "신용정보", "전자정부", "인공지능", "소프트웨어", "정보시스템")
+LAWMAKING_LOOKBACK_DAYS = 180
+LAWMAKING_PAGES = 3
 NOTICE_SOURCES = {
     "msit-notice": ("과학기술정보통신부", "https://www.msit.go.kr/bbs/list.do?bbsSeqNo=84&mId=109&mPid=103&sCode=user",
                     "/bbs/view.do", "nttSeqNo", "tr"),
@@ -54,6 +70,7 @@ NOTICE_SOURCES = {
     "krcert-alert": ("보호나라", "https://www.krcert.or.kr/kr/bbs/list.do?bbsId=B0000133&menuNo=205020",
                      "/kr/bbs/view.do", "nttId", "tr"),
 }
+PROPOSAL_SOURCES = {"lawmaking": ("국민참여입법센터", "https://opinion.lawmaking.go.kr/gcom/ogLmPp")}
 MSIT_NOTICE_REFERENCES = {
     "3186354": ("2026-04-01", "보안 공시", "정보보호 공시에 관한 고시 일부개정안 재행정예고"),
     "3186400": ("2026-09-09", "보안 운영", "과학기술정보통신부 정보보안 기본지침 일부개정안 행정예고"),
@@ -77,6 +94,8 @@ TOPICS = (
     ("공급망", re.compile(r"공급망|SBOM", re.I)),
 )
 NOTICE_PATTERN = re.compile(r"입법예고|행정예고|규정변경예고")
+# 기관 조직·정원 규정(직제)은 제목에 법령 이름이 들어가도 보안 의무와 관계가 없다.
+ORGANIZATION_RULE = re.compile(r"직제")
 URGENT_PATTERN = re.compile(r"긴급\s*(?:보안|패치|업데이트|권고)|(?:실제|활발히)\s*악용|악용\s*확인|제로데이")
 APPLIES_TO = {
     "개인정보": "개인정보처리자 및 처리시스템 운영 조직",
@@ -100,6 +119,17 @@ CURRENT_GUIDE_TAG = re.compile(r"^\[현재 안내서\]\s*")
 
 def clean_title(value):
     return CURRENT_GUIDE_TAG.sub("", " ".join(str(value or "").split()))
+
+
+def law_subjects():
+    """추적 법령 이름(공백·기호 제거)과 출처 키. 긴 이름부터 비교해야 시행령이 모법보다 먼저 맞는다."""
+    return sorted(((re.sub(r"\W", "", data[0]), source) for source, data in LAW_SOURCES.items()),
+                  key=lambda item: -len(item[0]))
+
+
+def law_subject(title, subjects=None):
+    normalized = re.sub(r"\W", "", title or "")
+    return next((source for subject, source in (subjects or law_subjects()) if subject in normalized), "")
 
 
 def iso_date(value):
@@ -167,7 +197,7 @@ def parse_notices(source, soup, today):
         if source == "krcert-alert":
             topic = topic or "보안 운영"
             kind = "urgent" if URGENT_PATTERN.search(title) else "advisory"
-        elif topic and NOTICE_PATTERN.search(title):
+        elif topic and NOTICE_PATTERN.search(title) and not ORGANIZATION_RULE.search(title):
             kind = "proposal"
         else:
             continue
@@ -184,7 +214,11 @@ def parse_law(source, soup, today):
     title, topic, path = LAW_SOURCES[source]
     notice = "admRul" in path or path.startswith("/행정규칙")
     records = {}
-    for header in soup.select("p.subTit" if notice else ".subtit1"):
+    headers = soup.select("p.subTit" if notice else ".subtit1")
+    if notice and not headers:
+        # 일부 고시(주요정보통신기반시설 취약점 분석·평가 기준 등)는 개정 이력을 연혁 버튼에만 적는다.
+        headers = soup.select('button[data-id^="history"]')
+    for header in headers:
         version = LAW_VERSION.search(" ".join(header.get_text(" ", strip=True).split()))
         if not version:
             continue
@@ -217,7 +251,66 @@ def parse_law(source, soup, today):
     ]
 
 
+def parse_lawmaking(board, soup, today, subjects=None):
+    """국민참여입법센터 목록에서 추적 법령의 예고만 고른다. 두 번째 값은 그 쪽의 전체 줄 수(다음 쪽 판단용)."""
+    subjects = subjects or law_subjects()
+    rows, seen = [], 0
+    for tr in soup.select("tbody tr"):
+        link = tr.select_one(f'td.subject a[href^="/gcom/{board}/"]')
+        if not link:
+            continue
+        seen += 1
+        item_id = urlsplit(link["href"]).path.rsplit("/", 1)[-1]
+        title = clean_title(link.get_text(" ", strip=True))
+        series = law_subject(title, subjects)
+        if not item_id.isdigit() or not series or ORGANIZATION_RULE.search(title):
+            continue
+        agency_cell = tr.select_one('td[data-th^="소관부처"] p, td[data-th^="기관"] p')
+        period = tr.select_one('td[data-th="입법의견 접수기간"]')
+        dates = [day for match in re.finditer(DATE_TEXT, period.get_text(" ", strip=True) if period else "")
+                 if (day := iso_date(match.group()))]
+        if not agency_cell or not dates or dates[0] > today:
+            continue
+        rows.append({
+            "id": f"lawmaking:{board}:{item_id}", "kind": "proposal", "source": "lawmaking",
+            "agency": agency_cell.get_text(" ", strip=True), "title": title[:250], "topic": LAW_SOURCES[series][1],
+            "published_at": dates[0], "effective_at": "", "deadline": dates[1] if len(dates) > 1 else "",
+            "change": "new", "url": f"{LAWMAKING_ROOT}/gcom/{board}/{item_id}",
+        })
+    return rows, seen
+
+
+def collect_lawmaking(today):
+    since = (date.fromisoformat(today) - timedelta(days=LAWMAKING_LOOKBACK_DAYS)).strftime("%Y%m%d")
+    subjects = law_subjects()
+    rows, answered, failed = {}, 0, None
+    for board, field in LAWMAKING_BOARDS.items():
+        for term in LAWMAKING_TERMS:
+            for page in range(1, LAWMAKING_PAGES + 1):
+                params = {field: term, "stYd": since, "edYd": today.replace("-", ""), "finishIncludeYn": "Y",
+                          "pageIndex": page}
+                try:
+                    response = requests.get(f"{LAWMAKING_ROOT}/gcom/{board}", params=params, timeout=(4, 8))
+                    response.raise_for_status()
+                except requests.RequestException as error:
+                    failed = error
+                    break
+                if urlsplit(response.url).hostname != urlsplit(LAWMAKING_ROOT).hostname:
+                    raise ValueError("Unexpected source host")
+                answered += 1
+                found, seen = parse_lawmaking(board, BeautifulSoup(response.content, "html.parser"), today, subjects)
+                rows.update((row["id"], row) for row in found)
+                if seen < 10:
+                    break
+    # 검색 한두 번이 실패해도 나머지 결과는 쓴다. 전부 실패하면 이전 자료를 유지하도록 오류를 올린다.
+    if not answered and failed:
+        raise failed
+    return list(rows.values())
+
+
 def _collect(source, today):
+    if source in PROPOSAL_SOURCES:
+        return collect_lawmaking(today)
     if source in GUIDE_SOURCES:
         parser, url = parse_guides, GUIDE_SOURCES[source][1]
     elif source in NOTICE_SOURCES:
@@ -287,6 +380,24 @@ def _msit_listing(soup, board, today):
     return rows
 
 
+def _instrument(title):
+    return "시행규칙" if "시행규칙" in title else "시행령" if "시행령" in title else "본문"
+
+
+def drop_duplicate_proposals(items):
+    """같은 예고가 부처 게시판과 국민참여입법센터에 모두 실리면 센터 쪽 하나만 남긴다(의견 기한이 함께 있다)."""
+    central = [row for row in items if row.get("source") in PROPOSAL_SOURCES and row.get("related_series")]
+
+    def repeated(row):
+        if row.get("kind") != "proposal" or row.get("source") in PROPOSAL_SOURCES or not row.get("related_series"):
+            return False
+        day = date.fromisoformat(row["published_at"])
+        return any(other["related_series"] == row["related_series"]
+                   and _instrument(other["title"]) == _instrument(row["title"])
+                   and abs((date.fromisoformat(other["published_at"]) - day).days) <= 7 for other in central)
+    return [row for row in items if not repeated(row)]
+
+
 def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_evidence.publish):
     today = (now or datetime.now(KST)).astimezone(KST).date().isoformat()
     path = Path(data_dir) / FILENAME
@@ -294,30 +405,34 @@ def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_ev
         previous = json.loads(path.read_text(encoding="utf-8")).get("items", [])
     except (OSError, ValueError, AttributeError):
         previous = []
-    sources = tuple(GUIDE_SOURCES) + tuple(LAW_SOURCES) + tuple(NOTICE_SOURCES)
+    sources = tuple(GUIDE_SOURCES) + tuple(LAW_SOURCES) + tuple(NOTICE_SOURCES) + tuple(PROPOSAL_SOURCES)
     items = []
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {source: executor.submit(collect, source, today) for source in sources}
         for source, job in futures.items():
             saved = [{**row, "title": clean_title(row["title"])} if "title" in row else row
-                     for row in previous if row.get("source") == source]
+                     for row in previous if row.get("source") == source
+                     and not (row.get("kind") == "proposal" and ORGANIZATION_RULE.search(row.get("title", "")))]
             try:
                 fresh = job.result()
             except (requests.RequestException, ValueError) as error:
                 print(f"[!] 가이드·법령 {source} 조회 보류: {type(error).__name__}")
                 fresh = []
-            if not fresh or source in GUIDE_SOURCES or source in NOTICE_SOURCES:
+            else:
+                if not fresh:
+                    # 사이트 구조가 바뀌면 오류 없이 0건이 된다. 이전 자료를 쓰되 실행 기록에 남긴다.
+                    print(f"[!] 가이드·법령 {source} 0건 — 이전 자료 유지")
+            if not fresh or source in GUIDE_SOURCES or source in NOTICE_SOURCES or source in PROPOSAL_SOURCES:
                 fresh = list({row["id"]: row for row in (*saved, *fresh)}.values())
             for row in sorted(fresh, key=lambda row: row["published_at"], reverse=True)[:64]:
                 items.append({**row, "audience": APPLIES_TO.get(row.get("topic"), ""), "applicability": "review"})
     if not items:
         raise ValueError("공식 가이드·법령 자료가 비어 있습니다")
-    subjects = sorted(((re.sub(r"\W", "", data[0]), source) for source, data in LAW_SOURCES.items()),
-                      key=lambda item: -len(item[0]))
+    subjects = law_subjects()
     for row in items:
         if row.get("kind") == "proposal":
-            normalized_title = re.sub(r"\W", "", row["title"])
-            row["related_series"] = next((source for subject, source in subjects if subject in normalized_title), "")
+            row["related_series"] = law_subject(row["title"], subjects)
+    items = drop_duplicate_proposals(items)
     payload = {"items": sorted(items, key=lambda row: row["published_at"], reverse=True)}
     path.parent.mkdir(parents=True, exist_ok=True)
     try:

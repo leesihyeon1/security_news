@@ -108,3 +108,55 @@ def test_pipc_current_guide_tag_and_layout_whitespace_are_removed_from_titles():
     assert [row["title"] for row in rows] == ["개인정보 유출등 대응 안내서"]
     assert security_guidance.clean_title("[현재 안내서]\n\t\t 공공 AX 프라이버시 보호 안내서") == "공공 AX 프라이버시 보호 안내서"
     assert security_guidance.clean_title("AI 에이전트 [현재 안내서] 보안수칙") == "AI 에이전트 [현재 안내서] 보안수칙"
+
+
+LAWMAKING_LIST = """
+<table><tbody>
+<tr><td>8</td><td class="subject"><a href="/gcom/ogLmPp/89596?finishIncludeYn=Y&amp;lsNm=x">개인정보 보호법 시행령 일부개정령안 입법예고</a>
+<span class="ogmark_2">일부</span></td>
+<td data-th="소관부처 (법령종류)"><p>개인정보보호위원회</p><p>(대통령령)</p></td><td data-th="법령분야">행정일반</td>
+<td data-th="입법의견 접수기간"><p>2026. 11. 23.</p><p>~2027. 1. 4.</p></td></tr>
+<tr><td>7</td><td class="subject"><a href="/gcom/ogLmPp/89288">개인정보 보호위원회 직제 시행규칙 일부개정령안 입법예고</a></td>
+<td data-th="소관부처 (법령종류)"><p>개인정보보호위원회</p></td>
+<td data-th="입법의견 접수기간"><p>2026. 11. 3.</p><p>~2026. 11. 10.</p></td></tr>
+<tr><td>6</td><td class="subject"><a href="/gcom/ogLmPp/87894">정보통신망 이용촉진 및 정보보호 등에 관한 법률 시행령 일부개정령(안) 입법예고</a></td>
+<td data-th="소관부처 (법령종류)"><p>방송미디어통신위원회</p></td>
+<td data-th="입법의견 접수기간"><p>2026. 8. 3.</p><p>~2026. 8. 25.</p></td></tr>
+</tbody></table>
+"""
+
+
+def test_lawmaking_keeps_only_notices_for_tracked_laws_with_their_comment_deadline():
+    rows, seen = security_guidance.parse_lawmaking("ogLmPp", BeautifulSoup(LAWMAKING_LIST, "html.parser"), "2026-12-13")
+    assert seen == 3
+    by_id = {row["id"]: row for row in rows}
+    assert set(by_id) == {"lawmaking:ogLmPp:89596", "lawmaking:ogLmPp:87894"}
+    assert not any("직제" in row["title"] for row in rows)
+    privacy = by_id["lawmaking:ogLmPp:89596"]
+    assert privacy["agency"] == "개인정보보호위원회"
+    assert (privacy["published_at"], privacy["deadline"]) == ("2026-11-23", "2027-01-04")
+    assert privacy["url"] == "https://opinion.lawmaking.go.kr/gcom/ogLmPp/89596"
+    assert security_guidance.law_subject(privacy["title"]) == "privacy-decree"
+    assert security_guidance.law_subject(by_id["lawmaking:ogLmPp:87894"]["title"]) == "network-decree"
+
+
+def test_board_copy_of_a_central_notice_is_dropped():
+    central = {"id": "lawmaking:ogLmPp:89596", "kind": "proposal", "source": "lawmaking", "related_series": "privacy-decree",
+               "title": "개인정보 보호법 시행령 일부개정령안 입법예고", "published_at": "2026-11-23"}
+    board = {"id": "pipc-notice:1", "kind": "proposal", "source": "pipc-notice", "related_series": "privacy-decree",
+             "title": "「개인정보 보호법 시행령」 일부개정령(안) 입법예고", "published_at": "2026-11-24"}
+    other = {**board, "id": "pipc-notice:2", "published_at": "2026-09-16"}
+    rule = {**board, "id": "pipc-notice:3", "title": "개인정보 보호법 시행규칙 개정안 입법예고"}
+    kept = security_guidance.drop_duplicate_proposals([central, board, other, rule])
+    assert [row["id"] for row in kept] == ["lawmaking:ogLmPp:89596", "pipc-notice:2", "pipc-notice:3"]
+
+
+def test_notice_revisions_listed_only_in_history_buttons_are_read():
+    markup = BeautifulSoup("""
+        <button data-id="history1"> 주요정보통신기반시설 취약점 분석·평가 기준 [시행 2025. 12. 24.]
+        [과학기술정보통신부고시 제2025-62호, 2025. 12. 24., 일부개정] </button>
+        <input name="admRulSeq" value="2100000270336">
+    """, "html.parser")
+    row, = security_guidance.parse_law("critical-assessment", markup, "2026-12-13")
+    assert (row["published_at"], row["effective_at"], row["version_state"]) == ("2025-12-24", "2025-12-24", "active")
+    assert row["agency"] == "과학기술정보통신부"

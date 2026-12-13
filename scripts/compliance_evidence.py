@@ -31,6 +31,7 @@ BODY = {
     "fsc-notice": ".board-view-wrap .body .cont",
     "krcert": ".content_html",
     "krcert-alert": ".content_html",
+    "lawmaking": ".detailContent",
     "kisa": ".board-view, .board_view, .view-contents, .view_contents, .view-content",
 }
 
