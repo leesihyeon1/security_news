@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 from bs4 import BeautifulSoup
+import pytest
 
 import ioc_feed
 import ioc_image_ocr
@@ -9,6 +10,42 @@ import ioc_image_ocr
 NOW = datetime(2026, 12, 10, 10, tzinfo=timezone.utc)
 URL = "https://research.samplevendor.com/report?id=42&token=private"
 HASH = {"type": "sha256", "value": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
+YARA_VALUE = "0000011308110611081620004001006f"
+YARA_REPORT = (
+    "https://cloud.google.com/blog/topics/threat-intelligence/"
+    "from-edge-appliances-to-fileless-windows-residency-plume-castle-deploys-flashhill-bootkit-and-coldstart-memory-only-framework/"
+)
+
+
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_article_skips_yara_bytes_and_keeps_hash_metadata_and_ioc_table(separator):
+    md5 = "7984ab556e5ca16d170e26eeb8dbb081"
+    text = separator.join((
+        "rule example {",
+        f'meta: md5 = "{md5}"',
+        "strings:",
+        f"$sample = {{ 13 [0-10] {YARA_VALUE}?? [2] 0A }}",
+        "condition: $sample }",
+        f"SHA-256 | {HASH['value']}",
+    ))
+    rows = ioc_feed.article_iocs(text, URL)
+    assert {(row["type"], row["value"]) for row in rows} == {
+        ("md5", md5), ("sha256", HASH["value"]),
+    }
+
+
+@pytest.mark.parametrize("value", [YARA_VALUE, "00000a13061204110520000200001106", "a21318110a061f0d9a201c010000147e"])
+def test_legacy_yara_bytes_are_removed_only_for_the_verified_source(value):
+    item = {"type": "md5", "value": value}
+    evidence = {"kind": "insight", "url": YARA_REPORT}
+    previous = {**item, "last_collected_at": NOW.isoformat(), "sources": [evidence]}
+    insight = {"url": YARA_REPORT + "?hl=en", "analyzed_at": NOW.isoformat(), "iocs": [item]}
+    assert ioc_feed.build([], [insight], previous=[previous], now=NOW)["items"] == []
+
+    independent = {**insight, "url": URL}
+    rows = ioc_feed.build([], [insight, independent], previous=[previous], now=NOW)["items"]
+    assert rows[0]["value"] == value
+    assert [source["url"] for source in rows[0]["sources"]] == ["https://research.samplevendor.com/report?id=42"]
 
 
 def test_korean_collection_day_and_same_day_evidence_merge():
