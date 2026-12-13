@@ -74,3 +74,16 @@ def test_rows_named_in_the_overview_are_included_beyond_the_top(tmp_path):
     cve_korean.enrich(items, [], limit=3, cache_path=tmp_path / "c.json",
                       llm=lambda prompt: seen.append(prompt) or "{}")
     assert "CVE-2026-0018" in seen[0] and "CVE-2026-0010" not in seen[0]
+
+
+def test_requests_are_split_so_one_broken_answer_does_not_lose_the_rest(tmp_path):
+    items = [{"cve": "CVE-2026-%04d" % n, "summary": "English text."} for n in range(10)]
+    calls = []
+
+    def llm(prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            return '{"items": [{"cve": "CVE-2026-0000", "title": "잘린'      # 출력 한도에서 잘린 답
+        return json.dumps({"items": [{"cve": "CVE-2026-0008", "title": "제품 권한 상승 취약점", "summary": "권한을 얻을 수 있습니다."}]})
+    cve_korean.enrich(items, [], limit=10, cache_path=tmp_path / "c.json", llm=llm)
+    assert len(calls) == 2 and items[8]["title"] == "제품 권한 상승 취약점" and "title" not in items[0]
