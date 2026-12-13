@@ -97,3 +97,44 @@ def test_kev_card_title_matches_its_label_when_two_kev_cves_are_grouped():
     ])
     assert len(rows) == 1
     assert rows[0]["title"].startswith(rows[0]["group_label"])
+
+
+def test_vendor_confirmation_outranks_newer_news_without_requiring_coverage():
+    cve = "CVE-2026-142748"
+    confirmation = ev("msrc", "NemesIIS security update", hours_ago=40,
+                      cves=[cve], vendor_exploited=True)
+    newer = [ev("dailysecu", "[긴급] 취약점 CVE-2026-{} 공개".format(1000 + index))
+             for index in range(cve_breaking.MAX_ITEMS)]
+
+    rows = items([confirmation, *newer])
+
+    assert len(rows) == cve_breaking.MAX_ITEMS
+    assert rows[0]["group_label"] == cve
+    assert rows[0]["title"].startswith("[실제 악용 확인]")
+    assert rows[0]["url"] == confirmation["url"]
+    assert rows[0]["signals"] == ["vendor"]
+    assert rows[0]["outlets"] == 0
+
+
+def test_iis_advisories_remain_separate_despite_joint_coverage():
+    advisories = cve_breaking.load_vendor_advisories()
+    comparison = ev("microsoft_security", "Critical IIS vulnerabilities CVE-2026-142748 and CVE-2026-105519")
+    now = datetime(2026, 12, 12, 11, 5, tzinfo=timezone.utc)
+    comparison["published_at"] = comparison["fetched_at"] = "2026-12-12T09:00:00Z"
+
+    rows = cve_breaking.build([*advisories, comparison], now=now)["items"]
+
+    assert {tuple(row["cves"]) for row in rows} == {("CVE-2026-142748",), ("CVE-2026-105519",)}
+    assert len(rows) == 2
+    assert all(row["articles"] == 0 and row["signals"] == ["vendor"] for row in rows)
+
+
+def test_vendor_confirmation_expires_and_requires_an_explicit_trusted_source():
+    cve = "CVE-2026-105519"
+    rows = items([
+        ev("msrc", "IIS vulnerability", hours_ago=49, cves=[cve], vendor_exploited=True),
+        ev("securityweek", "IIS vulnerability CVE-2026-145705", cves=["CVE-2026-145705"], vendor_exploited=True),
+        ev("msrc", "IIS vulnerability", cves=[cve], exploitation_status="active"),
+    ])
+
+    assert rows == []

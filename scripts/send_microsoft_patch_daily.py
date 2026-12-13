@@ -380,10 +380,11 @@ def main():
     epss_scores = common_utils.fetch_epss_scores([item["cve_id"] for item in new_items])
     for item in new_items:
         status = (item["exploited"] or "").lower()
+        item["vendor_exploited"] = "exploited:yes" in status
         item["triage"] = common_utils.classify_urgency(
             [item["cve_id"], item["title"], item["description"], item["impact"]],
             cvss_score=item["score"],
-            exploited="exploited:yes" in status,
+            exploited=item["vendor_exploited"],
             poc_public="publicly disclosed:yes" in status or "exploitation more likely" in status,
             epss=epss_scores.get(item["cve_id"]),
         )
@@ -401,7 +402,7 @@ def main():
     # 일간/주간 리포트용 통합 이벤트 로그 적재
     common_utils.append_events(
         [
-            common_utils.make_event(
+            dict(common_utils.make_event(
                 "msrc",
                 item["id"],
                 item["title"],
@@ -416,7 +417,7 @@ def main():
                 triage=item.get("triage"),
                 category="취약점",
                 category_reason="MSRC API 소스 — 보안 패치/취약점 공지이므로 카테고리 고정(LLM 판단 아님)",
-            )
+            ), vendor_exploited=item["vendor_exploited"])
             for item in new_items
         ]
     )
