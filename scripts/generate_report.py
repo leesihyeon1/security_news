@@ -1008,6 +1008,11 @@ CVE_SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "IMPORTANT": 1, "MEDIUM": 2, "MOD
 # 요약이 수백 건 모두 같아진다.
 NVD_BOILERPLATE_RE = re.compile(
     r"^\s*In the Linux kernel, the following vulnerability has been resolved:\s*", re.I)
+# 취약점 내용이 없는 첫 문장. 150자 요약이 이 문장 하나로 끝났다 —
+# "A flaw was found in external-secrets-operator.", "OpenAM is an access management solution."(실측 2026-12-13).
+CVE_LEAD_SENTENCE_RE = re.compile(
+    r"^(?:(?:A|An) (?:flaw|vulnerability|issue|security issue|bug) (?:was|has been) "
+    r"(?:found|discovered|identified|reported) in [^.]{1,100}|[^.]{2,80}? is (?:a|an|the) [^.]{3,160}?)\.\s+(?=\S)")
 # CVE 이름으로 쓸 제목을 주는 권고 피드. NVD 제목은 CVE 번호 그대로이고, 뉴스 제목은
 # 기사 제목이라 CVE 이름이 아니다.
 CVE_VENDOR_SOURCES = {"msrc", "github_advisory", "cisco_psirt", "fortinet_psirt", "paloalto_psirt"}
@@ -1018,11 +1023,16 @@ CVE_TITLE_SOURCES = CVE_VENDOR_SOURCES | {"cisa_kev", "exploit_db"}
 
 def _cve_item_text(text):
     text = NVD_BOILERPLATE_RE.sub("", " ".join(str(text or "").split()))
+    for _ in range(2):
+        text = CVE_LEAD_SENTENCE_RE.sub("", text, count=1)
     return public_text(summary_excerpt(text, CVE_ITEM_SUMMARY_CHARS))
 
 
 def load_cve_context(since):
-    return load_events_between(since - timedelta(days=CVE_CONTEXT_DAYS), since, sources=CVE_CONTEXT_SOURCES)
+    """직전 30일의 CVE 이벤트. 공식 기록은 KEV·점수·패치를, 그 밖의 기사는 CVE 하나만 다룬 경우의
+    패치 확인과 별칭에만 쓴다(NemesIIS 패치 보도가 보고 기간 전에 몰려 "패치 상태 미확인"이 떴다)."""
+    return [event for event in load_events_between(since - timedelta(days=CVE_CONTEXT_DAYS), since)
+            if event.get("cves")]
 
 
 def build_cve_items(events, cards=None, *, context_events=(), limit=MAX_CVE_ITEMS):
@@ -1044,6 +1054,14 @@ def build_cve_items(events, cards=None, *, context_events=(), limit=MAX_CVE_ITEM
             continue
         source = event.get("source") or ""
         if previous and source not in CVE_CONTEXT_SOURCES:
+            # 기사의 패치 여부는 자동 추출값이라 한 곳만으로는 믿지 않는다. 서로 다른 두 매체가
+            # 이 CVE 하나만 다루며 패치를 보도했으면 확인된 것으로 본다.
+            if len(cves) == 1 and cves[0] in merged and (event.get("fix_available") is True or any(
+                    isinstance(pkg, dict) and pkg.get("fixed") for pkg in event.get("affected_packages") or [])):
+                reporters = merged[cves[0]].setdefault("fix_reporters", set())
+                reporters.add(source)
+                if len(reporters) >= 2 and merged[cves[0]]["fix_status"] != "confirmed":
+                    merged[cves[0]]["fix_status"] = "confirmed"
             continue
         label = source_label(source)
         text = (event.get("ai_summary") or event.get("summary") or "").strip()
@@ -1139,6 +1157,16 @@ def build_cve_items(events, cards=None, *, context_events=(), limit=MAX_CVE_ITEM
         not row.get("in_cards"),
     ))
     return items[:limit]
+
+
+def korean_cve_items(items, events, context_events=()):
+    """상위 CVE의 한국어 제목·요약과 별칭. 실패해도 목록은 그대로 낸다."""
+    try:
+        import cve_korean
+        cve_korean.enrich(items, list(events or []) + list(context_events or []))
+    except Exception as error:
+        print("[-] CVE 한국어 정리 실패(목록은 원문 유지): {}".format(type(error).__name__))
+    return items
 
 
 def public_cve_inventory(items):
@@ -3069,10 +3097,12 @@ def main():
     except Exception as error:
         print("[-] 취약점 인시던트 판정 실패(리포트에는 영향 없음): {}".format(error))
 
+    cve_context = load_cve_context(since)
     dashboard_payload = build_dashboard_payload(
         title, args.period, period_label, stats, "", all_highlights, cards, all_trend_reads, keywords,
         weekly_trends=weekly_trends, campaigns=campaigns,
-        cve_items=build_cve_items(events, cards, context_events=load_cve_context(since), limit=None),
+        cve_items=korean_cve_items(build_cve_items(events, cards, context_events=cve_context, limit=None),
+                                   events, cve_context),
     )
     try:
         refresh_public_summary(dashboard_payload)
