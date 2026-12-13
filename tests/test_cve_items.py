@@ -67,7 +67,7 @@ def test_roundup_article_does_not_lend_its_level_or_products_to_unmentioned_cves
     assert by_cve["CVE-2026-2201"]["products"] == ["Cisco ISE", "Claude Code"]
 
 
-def test_order_puts_carded_then_kev_then_level_then_severity_then_cvss():
+def test_order_prioritizes_kev_and_p1_before_critical_cvss_and_p2():
     events = [
         _event("nvd", ["CVE-2026-3001"], severity="HIGH", score=7.0),
         _event("nvd", ["CVE-2026-3002"], severity="CRITICAL", score=9.9),
@@ -77,7 +77,7 @@ def test_order_puts_carded_then_kev_then_level_then_severity_then_cvss():
     ]
     cards = [{"cve_ids": ["CVE-2026-3005"]}]
     order = [row["cve"] for row in gr.build_cve_items(events, cards)]
-    assert order == ["CVE-2026-3005", "CVE-2026-3003", "CVE-2026-3004", "CVE-2026-3002", "CVE-2026-3001"]
+    assert order == ["CVE-2026-3003", "CVE-2026-3002", "CVE-2026-3004", "CVE-2026-3005", "CVE-2026-3001"]
     carded = [row for row in gr.build_cve_items(events, cards) if row.get("in_cards")]
     assert [row["cve"] for row in carded] == ["CVE-2026-3005"]
 
@@ -87,8 +87,56 @@ def test_empty_fields_are_not_serialized():
     assert set(row) == {"cve", "sources", "severity", "cvss", "published"}
 
 
+def test_cve_evidence_keeps_official_score_and_is_scoped_to_one_id():
+    first, second = "CVE-2026-142748", "CVE-2026-105519"
+    advisory = "https://msrc.microsoft.com/update-guide/vulnerability/" + first
+    events = [
+        _event("msrc", [first], score=9.8, vendor_exploited=True, fix_available=True, url=advisory),
+        _event("cisa_kev", [first], due_date="2026-12-30"),
+        _event("nvd", [first], score=9.1),
+        _event("msrc", [first, second], summary=first + " / " + second, score=10,
+               vendor_exploited=True, fix_available=True, triage={"level": "P1"}),
+        _event("nvd", [second], score=0),
+    ]
+    rows = {row["cve"]: row for row in gr.build_cve_items(events)}
+    assert rows[first]["cvss"] == 9.1
+    assert rows[first]["vendor_exploited"] and rows[first]["kev"]
+    assert rows[first]["fix_status"] == "confirmed"
+    assert rows[first]["due_date"] == "2026-12-30"
+    assert rows[first]["advisory_url"] == advisory
+    assert rows[second]["cvss"] == 0
+    assert not {"vendor_exploited", "fix_status", "level", "kev"} & rows[second].keys()
+    assert gr.build_cve_items(events[:1])[0]["cvss"] == 9.8
+
+
 def test_payload_carries_cve_items():
     stats = gr.build_stats([])
     payload = gr.build_dashboard_payload("t", "daily", "2026-09-26 00:00 ~ 2026-09-27 00:00 (UTC)", stats, "",
                                          [], [], [], cve_items=[{"cve": "CVE-2026-5000"}])
     assert payload["cve_items"] == [{"cve": "CVE-2026-5000"}]
+
+
+def test_prior_official_evidence_enriches_current_rows_without_importing_old_cves_or_grades():
+    current, historical = "CVE-2026-142748", "CVE-2026-105519"
+    events = [_event("boannews", [current], triage={"level": "P2"})]
+    evidence = [
+        _event("cisa_kev", [current], due_date="2026-12-30", triage={"level": "P1"}),
+        _event("nvd", [current], score=9.8, epss=0.99),
+        _event("cisa_kev", [historical], triage={"level": "P1"}),
+        _event("boannews", [current], fix_available=True),
+    ]
+    rows = gr.build_cve_items(events, context_events=evidence)
+    assert len(rows) == 1
+    assert rows[0]["cve"] == current and rows[0]["level"] == "P2"
+    assert rows[0]["kev"] and rows[0]["cvss"] == 9.8 and rows[0]["due_date"] == "2026-12-30"
+    assert "epss" not in rows[0] and "fix_status" not in rows[0]
+
+
+def test_inventory_counts_include_rows_beyond_the_export_limit(monkeypatch):
+    monkeypatch.setattr(gr, "MAX_CVE_ITEMS", 1)
+    rows = [{"cve": "CVE-2026-0001", "kev": True, "vendor_exploited": True, "level": "P1"},
+            {"cve": "CVE-2026-0002", "cvss": 9.8}]
+    public = gr.public_cve_inventory(rows)
+    assert public["cve_items"] == rows[:1]
+    assert public["cve_summary"] == {"total": 2, "confirmed": 1, "kev": 1, "vendorOnly": 0,
+                                     "p1": 1, "p2": 0, "critical": 1, "unscored": 1}

@@ -22,8 +22,11 @@ def refresh_file(path):
     status = payload.get("data_status") or {}
     if not (status.get("period_start") and status.get("period_end")):
         return None
-    events = report.load_events_between(_parse(status["period_start"]), _parse(status["period_end"]))
-    payload["cve_items"] = report.build_cve_items(events, report.correlate_by_cve(events))
+    since = _parse(status["period_start"])
+    events = report.load_events_between(since, _parse(status["period_end"]))
+    rows = report.build_cve_items(events, report.correlate_by_cve(events), context_events=report.load_cve_context(since),
+                                 limit=None)
+    payload.update(report.public_cve_inventory(rows))
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return len(payload["cve_items"])
 
