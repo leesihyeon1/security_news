@@ -81,8 +81,9 @@ def load_state():
     return common_utils.load_json_state(STATE_FILE, lambda: {"sent_ids": []})
 
 
-def save_state(sent_ids):
-    common_utils.save_json_state(STATE_FILE, {"sent_ids": sent_ids}, max_items=MAX_STORED_SENT_IDS, keys_to_trim=["sent_ids"])
+def save_state(state):
+    # enrich_attempts(분석 실패 재시도 횟수)도 함께 저장한다 — sent_ids만 쓰면 다른 키가 지워진다.
+    common_utils.save_json_state(STATE_FILE, state, max_items=MAX_STORED_SENT_IDS, keys_to_trim=["sent_ids"])
 
 
 def article_id(source_name, item):
@@ -262,6 +263,33 @@ def send_email(items):
     text_body, html_body = build_email_body(items)
     return common_utils.send_email_message(subject, text_body, html_body)
 
+def analyze_items(items):
+    """본문을 받아 리포트용 통합 분석(category/severity/pirs 등)을 채운다.
+
+    알림을 보내기 전에 해 둬야 분석이 실패한 공지를 알림·적재 없이 다음 실행으로 미룰 수 있다.
+    """
+    for idx, item in enumerate(items):
+        if idx > 0:
+            time.sleep(ARTICLE_FETCH_DELAY_SECONDS)
+        print(f"본문 수집중: {item['title']}")
+        content = get_article_content(item["link"])
+        item["content"] = content
+        if content:
+            # 본문에서 발견된 CVE를 병합 (이벤트 로그에 반영됨)
+            item["extracted_cves"] = sorted(
+                set(item.get("extracted_cves") or []) | set(common_utils.extract_cves(content))
+            )
+            item["iocs"] = common_utils.extract_iocs(content)
+            item["attack_techniques"] = common_utils.extract_attack_techniques(item["title"], content)
+        else:
+            item["iocs"] = []
+            item["attack_techniques"] = []
+        item["body_chars"] = len(content)
+        # 본문이 없어도 제목만으로 최소한의 카테고리 분류는 시도한다 — 여기서 완전히 건너뛰면
+        # 이 공지가 카테고리별/PIR 집계에서 통째로 빠진다.
+        item["enrichment"] = common_utils.ai_enrich_article(item["title"], content) or {}
+
+
 def send_to_slack(items):
     """메일과 동일한 데이터를 받아 슬랙으로 전송"""
     if not items:
@@ -276,46 +304,13 @@ def send_to_slack(items):
         {"type": "divider"}
     ]
 
-    for idx, item in enumerate(items):
-
-        if idx > 0:
-            time.sleep(ARTICLE_FETCH_DELAY_SECONDS)
-
-        print(f"본문 수집중: {item['title']}")
-
-        content = get_article_content(
-            item["link"]
-        )
-
+    for item in items:
+        content = item.get("content") or ""
         if content:
-            # 본문에서 발견된 CVE를 병합 (이벤트 로그에 반영됨)
-            item["extracted_cves"] = sorted(
-                set(item.get("extracted_cves") or []) | set(common_utils.extract_cves(content))
-            )
-
             print(f"AI 분석중: {item['title']}")
-
-            ai_result = ai_summarize(
-                item["title"],
-                content
-             )
-
-            # Slack 알림 문구(ai_result)와는 별도로, 리포트용 통합 enrichment(category/
-            # severity/pirs 등)를 채워 이벤트 로그에 저장한다 — 없으면 이 소스 기사는
-            # 카테고리별/PIR 집계에서 빠지게 된다.
-            item["enrichment"] = common_utils.ai_enrich_article(item["title"], content) or {}
-            item["iocs"] = common_utils.extract_iocs(content)
-            item["attack_techniques"] = common_utils.extract_attack_techniques(item["title"], content)
-            item["body_chars"] = len(content)
-
+            ai_result = ai_summarize(item["title"], content)
         else:
-             ai_result = "본문을 가져오지 못했습니다."
-             # 본문이 없어도 제목만으로 최소한의 카테고리 분류는 시도한다 — 여기서
-             # 완전히 건너뛰면 이 기사가 카테고리별/PIR 집계에서 통째로 빠진다.
-             item["enrichment"] = common_utils.ai_enrich_article(item["title"], "") or {}
-             item["iocs"] = []
-             item["attack_techniques"] = []
-             item["body_chars"] = 0
+            ai_result = "본문을 가져오지 못했습니다."
 
         triage = item.get("triage")
         tracked_link = common_utils.tracking_url("kisa:{}".format(item["id"]), item["link"])
@@ -353,7 +348,7 @@ def main():
         return
 
     # 제목·요약에서 CVE 번호 추출 후 EPSS(악용 확률)와 연계하여 긴급도 분류 (P1/P2/P3)
-    # 본문 크롤링 시점(send_to_slack)에 본문 내 CVE가 추가로 병합됩니다.
+    # 본문 수집 시점(analyze_items)에 본문 내 CVE가 추가로 병합됩니다.
     for item in new_items:
         item["extracted_cves"] = common_utils.extract_cves(item["title"], item["summary"])
     epss_scores = common_utils.fetch_epss_scores(
@@ -366,6 +361,22 @@ def main():
             epss=max(epss_values) if epss_values else None,
         )
 
+    analyze_items(new_items)
+    # AI 분석이 실패한 공지는 알림·적재·발송 기록을 모두 미뤄 다음 실행(5분 뒤)에서 다시 분석한다.
+    new_items, deferred, attempts = common_utils.defer_failed_enrichment(new_items, state.get("enrich_attempts"))
+    for item in deferred:
+        print("AI 분석 실패 — 다음 실행에서 다시 분석합니다: {}".format(item["title"][:60]))
+    for item in new_items:
+        if item.get("enrichment_failed_attempts"):
+            print("AI 분석 {}회 실패 — 분석 없이 적재합니다: {}".format(
+                item["enrichment_failed_attempts"], item["title"][:60]))
+    if attempts != (state.get("enrich_attempts") or {}):
+        state["enrich_attempts"] = attempts
+        save_state(state)
+    if not new_items:
+        print("No KISA/KrCERT items ready (all waiting for analysis retry).")
+        return
+
     slack_sent = send_to_slack(new_items)
     email_sent = send_email(new_items)
 
@@ -374,9 +385,10 @@ def main():
         print("Slack/email delivery failed. State not saved; will retry on next run.")
         return
 
-    save_state(state["sent_ids"] + [item["id"] for item in new_items])
+    state["sent_ids"] = state["sent_ids"] + [item["id"] for item in new_items]
+    save_state(state)
 
-    # 일간/주간 리포트용 통합 이벤트 로그 적재 — send_to_slack()에서 채운 enrichment를
+    # 일간/주간 리포트용 통합 이벤트 로그 적재 — analyze_items()에서 채운 enrichment를
     # category/severity/pirs 등 공통 스키마 필드로 반영한다 (asec_notifier.py와 동일 패턴)
     events_to_append = []
     for item in new_items:

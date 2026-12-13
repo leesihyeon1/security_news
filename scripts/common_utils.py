@@ -1143,6 +1143,39 @@ def ai_enrich_article(title, body):
         print("[-] AI enrichment 실패: {}".format(error))
         return None
 
+# AI 기사 분석이 실패한 기사는 바로 '미분류'로 적재하지 않고 다음 실행(5분 뒤)에서 다시 분석한다.
+# 실패는 대부분 일시적이다(모델 응답 시간 초과, 중간에 잘린 JSON) — RSS 수집기는 이미 이렇게 하고 있고,
+# 보안뉴스·KISA 수집기는 한 번 실패하면 그대로 미분류로 남았다(30일 미분류 93건 중 30건).
+# 같은 기사가 계속 앞을 막지 않도록 횟수를 제한하고, 한도에 닿으면 분석 없이 적재한다.
+ENRICH_MAX_ATTEMPTS = 3
+ENRICH_ATTEMPTS_KEPT = 200
+
+
+def defer_failed_enrichment(items, attempts, max_attempts=ENRICH_MAX_ATTEMPTS):
+    """분석에 실패한 기사를 다음 실행으로 미룬다.
+
+    items: "id"와 "enrichment"(실패면 빈 값)를 가진 기사 목록. attempts: 기사 id별 실패 횟수(상태 파일 값).
+    반환: (이번에 처리할 기사, 미룬 기사, 갱신된 실패 횟수).
+    """
+    attempts = dict(attempts or {})
+    ready, deferred = [], []
+    for item in items:
+        key = item["id"]
+        if item.get("enrichment"):
+            attempts.pop(key, None)
+            ready.append(item)
+            continue
+        count = attempts.get(key, 0) + 1
+        if count < max_attempts:
+            attempts[key] = count
+            deferred.append(item)
+        else:
+            attempts.pop(key, None)
+            item["enrichment_failed_attempts"] = count
+            ready.append(item)
+    # 피드에서 사라져 다시 오지 않는 기사의 기록이 쌓이지 않게 최근 것만 남긴다.
+    return ready, deferred, dict(list(attempts.items())[-ENRICH_ATTEMPTS_KEPT:])
+
 def enrichment_response_bits(enrichment):
     """알림 메시지에 붙일 대응 판단 정보 조각(영향 버전, 패치 상태). 없으면 빈 리스트."""
     enrichment = enrichment or {}
