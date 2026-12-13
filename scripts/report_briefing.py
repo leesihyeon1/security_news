@@ -11,6 +11,8 @@ MISSING_RE = re.compile(
     r"한국어 요약을 준비하지 못했습니다|AI 해석을 생성하지 못해|요약을 생성하지 못했습니다|"
     r"Issues\s*(?:필드|목록)|분석 대상 핵심 위협이 식별되지|세부 위협 정보가 없습니다", re.I)
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.I)
+BOLD_HEADING = re.compile(r"^\*\*([^*]+)\*\*\s*")
+SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+")
 
 
 def article_url(value):
@@ -38,6 +40,22 @@ def parse_narrative(text):
     return {"overview": sections.get("총평", "").strip(),
             "threats": re.findall(r"(?m)^\d+[.)]\s+(.+)$", sections.get(HEADERS[1], "")),
             "actions": re.findall(r"(?m)^\d+[.)]\s+(.+)$", sections.get(HEADERS[2], ""))}
+
+
+def with_issue_overview(narrative, issues, threats):
+    """Make the overview cover every selected issue in the same order."""
+    lines = []
+    for issue, threat in zip(issues, threats, strict=True):
+        heading = BOLD_HEADING.match(threat)
+        title = f"**{heading[1].strip()}**" if heading else ""
+        detail = SENTENCE_BREAK.split(threat[heading.end() if heading else 0:].strip(), maxsplit=1)[0]
+        mentioned = set(CVE_RE.findall((title + " " + detail).upper()))
+        missing = [value for value in issue.get("cves", ()) if value not in mentioned]
+        identifiers = f"({', '.join(missing)})" if missing else ""
+        line = " ".join(filter(None, (title, identifiers, detail)))
+        lines.append(f"- {line}")
+    return re.sub(r"(?ms)^\[총평\]\s*\n.*?(?=^\[|\Z)",
+                  lambda _: "[총평]\n" + "\n".join(lines) + "\n\n", narrative, count=1)
 
 
 def narrative_problem(text, count=None):
@@ -84,9 +102,7 @@ def select_issues(cards, articles, limit=3):
                 continue
             sources = _sources(row)
             title = public_text(row.get("cve") if is_card else row.get("title"))
-            cves = sorted(set(CVE_RE.findall(summary.upper())))
-            if is_card and not cves:
-                cves = sorted(set(CVE_RE.findall(title.upper())))
+            cves = sorted(set(CVE_RE.findall((title + " " + summary).upper())))
             key = row.get("ref") or hashlib.sha256((title + summary).encode()).hexdigest()[:12]
             candidate = {"id": key, "title": title, "summary": summary,
                          "action": public_text(row.get("remediation") or row.get("recommended_action") or ""),
