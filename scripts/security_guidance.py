@@ -97,6 +97,7 @@ NOTICE_PATTERN = re.compile(r"입법예고|행정예고|규정변경예고")
 # 기관 조직·정원 규정(직제)은 제목에 법령 이름이 들어가도 보안 의무와 관계가 없다.
 ORGANIZATION_RULE = re.compile(r"직제")
 URGENT_PATTERN = re.compile(r"긴급\s*(?:보안|패치|업데이트|권고)|(?:실제|활발히)\s*악용|악용\s*확인|제로데이")
+CVE_ID = re.compile(r"CVE-\d{4}-\d{4,7}(?!\d)", re.I)
 APPLIES_TO = {
     "개인정보": "개인정보처리자 및 처리시스템 운영 조직",
     "사고 대응": "정보통신서비스 운영 조직 및 사고 대응 담당",
@@ -398,7 +399,40 @@ def drop_duplicate_proposals(items):
     return [row for row in items if not repeated(row)]
 
 
-def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_evidence.publish):
+def _load_kev():
+    import vuln_hunter  # CVE 대시보드와 같은 12시간 KEV 캐시를 쓴다.
+
+    return vuln_hunter.load_kev()
+
+
+def mark_exploited(items, documents, kev, previous=()):
+    """보호나라 보안공지가 고치는 CVE 중 CISA KEV(실제 악용 확인)에 오른 것이 있으면 긴급으로 올린다.
+
+    공지 제목은 거의 늘 "OO 제품 보안 업데이트 권고"라 제목만 보던 판정은 한 건도 긴급으로 고르지
+    못했다(2026-12-13). KEV나 원문을 받지 못한 공지는 이전 판정을 그대로 둔다.
+    """
+    earlier = {row["id"]: row.get("exploited_cves", []) for row in previous if "id" in row}
+    for row in items:
+        if row.get("source") != "krcert-alert":
+            continue
+        document = documents.get(row["id"])
+        if kev and document is not None:
+            texts = [part.get("text", "") for part in document.get("sections", [])]
+            # 원문 근거는 700자씩 잘려 있어 CVE 번호가 경계에서 둘로 나뉠 수 있다. 붙여 읽은 것과
+            # 띄어 읽은 것을 모두 본다. 잘못 이어진 번호는 KEV에 없으니 걸러진다.
+            found = {cve.upper() for text in ("".join(texts), " ".join(texts)) for cve in CVE_ID.findall(text)}
+            hits = sorted(cve for cve in found if cve in kev)
+        else:
+            hits = earlier.get(row["id"], [])
+        if hits:
+            row.update(kind="urgent", exploited_cves=hits)
+        else:
+            row.pop("exploited_cves", None)
+            row["kind"] = "urgent" if URGENT_PATTERN.search(row.get("title", "")) else "advisory"
+    return items
+
+
+def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_evidence.publish, load_kev=_load_kev):
     today = (now or datetime.now(KST)).astimezone(KST).date().isoformat()
     path = Path(data_dir) / FILENAME
     try:
@@ -435,10 +469,17 @@ def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_ev
     items = drop_duplicate_proposals(items)
     payload = {"items": sorted(items, key=lambda row: row["published_at"], reverse=True)}
     path.parent.mkdir(parents=True, exist_ok=True)
+    documents = {}
     try:
-        publish_evidence(path.parent, payload["items"], {source: LAW_ROOT + data[2] for source, data in LAW_SOURCES.items()})
+        documents = publish_evidence(path.parent, payload["items"],
+                                     {source: LAW_ROOT + data[2] for source, data in LAW_SOURCES.items()}) or {}
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"[!] 컴플라이언스 근거 발행 보류: {type(error).__name__}")
+    if any(row.get("source") == "krcert-alert" for row in payload["items"]):
+        kev = load_kev()
+        if not kev:
+            print("[!] CISA KEV 조회 실패 — 보안공지 긴급 판정은 이전 결과 유지")
+        mark_exploited(payload["items"], documents, kev, previous)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
