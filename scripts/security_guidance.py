@@ -93,6 +93,15 @@ APPLIES_TO = {
 }
 
 
+# 개인정보보호위원회 안내서 게시판은 제목 앞에 "[현재 안내서]" 꼬리표를 붙이고, 꼬리표와 제목 사이에
+# 줄바꿈·탭이 든 한 덩어리 글자로 준다. 화면에 "[현재 안내서] 개인정보…"가 그대로 보였다(2026-12-13).
+CURRENT_GUIDE_TAG = re.compile(r"^\[현재 안내서\]\s*")
+
+
+def clean_title(value):
+    return CURRENT_GUIDE_TAG.sub("", " ".join(str(value or "").split()))
+
+
 def iso_date(value):
     if not re.fullmatch(DATE_TEXT, value.strip()):
         return ""
@@ -120,10 +129,11 @@ def parse_guides(source, soup, today):
             if (parts.scheme != "https" or parts.netloc != board_parts.netloc or parts.path != detail_path
                     or not item_id.isdigit()):
                 continue
-            title = " ".join(link.stripped_strings)
+            title = " ".join(" ".join(link.stripped_strings).split())
             if (not GUIDANCE_TITLE.search(title) or "전체 목록" in title
                     or title.startswith(("[과거 안내서]", "[기타 자료]"))):
                 break
+            title = clean_title(title)
             topic = next((name for name, pattern in TOPICS if pattern.search(title)), "개인정보" if source == "pipc" else "보안 운영")
             rows[item_id] = {
                 "id": f"{source}:{item_id}", "kind": "guide", "source": source, "agency": label, "title": title[:250],
@@ -289,7 +299,8 @@ def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_ev
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {source: executor.submit(collect, source, today) for source in sources}
         for source, job in futures.items():
-            saved = [row for row in previous if row.get("source") == source]
+            saved = [{**row, "title": clean_title(row["title"])} if "title" in row else row
+                     for row in previous if row.get("source") == source]
             try:
                 fresh = job.result()
             except (requests.RequestException, ValueError) as error:

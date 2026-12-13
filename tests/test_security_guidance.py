@@ -94,3 +94,17 @@ def test_version_evidence_does_not_mix_effective_dates():
     documented = compliance_evidence.revision_evidence(rows, markup)
     assert documented[rows[0]["id"]]["sections"][0]["label"] == "제30조"
     assert [part["label"] for part in documented[rows[1]["id"]]["sections"]] == ["제28조", "부칙"]
+
+
+def test_pipc_current_guide_tag_and_layout_whitespace_are_removed_from_titles():
+    markup = BeautifulSoup("""
+        <table><tbody>
+        <tr><td><a href="/np/cop/bbs/selectBoardArticle.do?nttId=901">[현재 안내서]
+\t\t\t    \t\t\t    개인정보 유출등 대응 안내서</a></td><td>2026-12-01</td></tr>
+        <tr><td><a href="/np/cop/bbs/selectBoardArticle.do?nttId=902">[과거 안내서] 개인정보 안내서</a></td><td>2026-12-01</td></tr>
+        </tbody></table>
+    """, "html.parser")
+    rows = security_guidance.parse_guides("pipc", markup, "2026-12-10")
+    assert [row["title"] for row in rows] == ["개인정보 유출등 대응 안내서"]
+    assert security_guidance.clean_title("[현재 안내서]\n\t\t 공공 AX 프라이버시 보호 안내서") == "공공 AX 프라이버시 보호 안내서"
+    assert security_guidance.clean_title("AI 에이전트 [현재 안내서] 보안수칙") == "AI 에이전트 [현재 안내서] 보안수칙"
