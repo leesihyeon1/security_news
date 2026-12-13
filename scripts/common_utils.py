@@ -976,6 +976,7 @@ ENRICH_PROMPT = """당신은 보안관제(SOC) 조직의 위협 인텔리전스 
   "category_reason": "이 카테고리를 고른 근거 한 문장(한국어) — 아래 기준 중 어느 것에 해당하는지 명시",
   "affected_products": ["영향받는 제품·서비스명. 영문 공식 명칭으로 정규화 (예: Fortinet FortiGate, Apache Tomcat)"],
   "affected_versions": ["영향받는 버전·버전 범위. 기사에 명시된 것만 (예: 7.2.0~7.2.4, 3.x 전체). 없으면 빈 배열"],
+  "product_scope": "기사가 다루는 핵심 영향 대상의 유형: endpoint_app(사용자 PC·업무 단말에 설치해 쓰는 프로그램. 메신저·브라우저와 확장 프로그램·문서/PDF 프로그램·원격제어·압축 등 유틸리티·백신/인증서 같은 보안 프로그램·개발 도구·게임/미디어 프로그램, 또는 그 설치 파일·업데이트 경로)|os(운영체제 자체)|server(서버·웹 애플리케이션·기업 업무 시스템)|network(네트워크·보안 장비)|cloud(클라우드·SaaS 서비스)|mobile(모바일 전용 앱·기기)|none(특정 제품이 핵심이 아님) 중 하나",
   "threat_actor": "언급된 공격 그룹명(영문 공식 명칭, 예: Lazarus). 없으면 빈 문자열",
   "malware_family": "언급된 악성코드·랜섬웨어 패밀리명(영문). 없으면 빈 문자열",
   "attack_techniques": ["기사에 서술된 공격 기법의 MITRE ATT&CK Enterprise 기법 ID (예: T1566, T1059.001). 기사 내용상 명확한 것만, 최대 5개. 불확실하면 빈 배열"],
@@ -1029,6 +1030,9 @@ ENRICH_CATEGORIES = (
 ENRICH_RELEVANCES = ("high", "medium", "low")
 ENRICH_DEPTHS = ("analysis", "report", "news", "opinion")
 ENRICH_NOVELTIES = ("new", "update", "known")
+# 최신 기사 탭의 'PC·업무용 프로그램 보안' 구역이 endpoint_app을 고른다. 제품 이름 목록으로는
+# 목록 밖 프로그램(FL Studio, OpenCode 등)을 놓쳐 기사 분석 단계에서 유형을 함께 받는다.
+ENRICH_PRODUCT_SCOPES = ("endpoint_app", "os", "server", "network", "cloud", "mobile", "none")
 ENRICH_BODY_MAX_CHARS = 4000
 
 def _clean_str_list(value, limit):
@@ -1111,6 +1115,7 @@ def ai_enrich_article(title, body):
         exploitation = str(data.get("exploitation") or "").lower()
         content_depth = str(data.get("content_depth") or "").lower()
         novelty = str(data.get("novelty") or "").lower()
+        product_scope = str(data.get("product_scope") or "").strip().lower()
         fix_raw = str(data.get("fix_available") or "").lower()
         return {
             "summary": clean_text(data.get("summary"))[:500] or None,
@@ -1125,6 +1130,7 @@ def ai_enrich_article(title, body):
             "category_reason": clean_text(data.get("category_reason"))[:200] or None,
             "affected_products": _clean_str_list(data.get("affected_products"), 10),
             "affected_versions": _clean_str_list(data.get("affected_versions"), 10),
+            "product_scope": product_scope if product_scope in ENRICH_PRODUCT_SCOPES else None,
             "threat_actor": clean_text(data.get("threat_actor")) or None,
             "malware_family": clean_text(data.get("malware_family")) or None,
             "attack_techniques": validate_attack_techniques(data.get("attack_techniques")),
@@ -2050,7 +2056,8 @@ def make_event(source, item_id, title, url="", summary="", severity="", score=No
                cluster=None, pirs=None, content_depth="", body_chars=None,
                recommended_actions=None, affected_versions=None, novelty="", category_reason="",
                analyst_review=None, affected_packages=None, image_url="", body_source="",
-               classification_quality="", source_updated_at="", cvss_vector="", cwes=None):
+               classification_quality="", source_updated_at="", cvss_vector="", cwes=None,
+               product_scope=""):
     """모든 수집 스크립트가 공유하는 통합 이벤트 스키마. 일간/주간 리포트의 입력이 됩니다.
 
     epss/exploitation_status는 명시하지 않으면 triage 결과에서 물려받는다.
@@ -2077,6 +2084,7 @@ def make_event(source, item_id, title, url="", summary="", severity="", score=No
         "category": clean_text(category),
         "category_reason": clean_text(category_reason),
         "affected_products": [clean_text(p) for p in (affected_products or []) if clean_text(p)],
+        "product_scope": product_scope if product_scope in ENRICH_PRODUCT_SCOPES else "",
         "epss": epss,
         "exploitation_status": (triage or {}).get("exploitation") or "none",
         "kev": bool(kev) or source == "cisa_kev",
