@@ -95,6 +95,10 @@ def public_article(event):
     # Old BleepingComputer events may contain Google News' generic image.
     image = ("" if source == "bleepingcomputer" and news_media.is_google_news_url(url)
              else public_url(event.get("image_url")))
+    # PC·업무용 프로그램 기사는 같은 제품끼리 묶어 보여 주도록 제품 이름(기사에서 뽑은 공개 정보)을 싣는다.
+    scope = event.get("product_scope") if event.get("product_scope") in common_utils.ENRICH_PRODUCT_SCOPES else ""
+    products = [name for name in (public_text(str(value)).strip()[:80] for value in (event.get("affected_products") or [])[:3])
+                if name] if scope == "endpoint_app" else []
     return {
         "ref": common_utils.event_ref(event.get("id") or url),
         "title": title[:500],
@@ -108,6 +112,8 @@ def public_article(event):
         "image_url": image,
         # 기사 사진이 없을 때만 언론사 대표 이미지(저장된 값, 네트워크 없음)를 함께 싣는다.
         "source_image": "" if image else news_media.cached_outlet_image(url),
+        "product_scope": scope,
+        "products": products,
     }
 
 

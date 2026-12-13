@@ -265,6 +265,7 @@ def main():
                         category=enrichment.get("category") or "",
                         category_reason=enrichment.get("category_reason") or "",
                         affected_products=enrichment.get("affected_products"),
+                        product_scope=enrichment.get("product_scope") or "",
                         threat_actor=enrichment.get("threat_actor") or "",
                         malware_family=enrichment.get("malware_family") or "",
                         relevance=enrichment.get("relevance") or "",
