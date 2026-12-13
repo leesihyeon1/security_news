@@ -140,3 +140,22 @@ def test_inventory_counts_include_rows_beyond_the_export_limit(monkeypatch):
     assert public["cve_items"] == rows[:1]
     assert public["cve_summary"] == {"total": 2, "confirmed": 1, "kev": 1, "vendorOnly": 0,
                                      "p1": 1, "p2": 0, "critical": 1, "unscored": 1}
+
+
+def test_patch_reported_by_two_outlets_before_the_period_counts_as_confirmed():
+    """실측: NemesIIS 패치 보도가 보고 기간 전에 몰려 "패치 상태 미확인"이 떴다. 한 곳만으로는 믿지 않는다."""
+    current = "CVE-2026-142748"
+    events = [_event("thehackernews", [current, "CVE-2026-105519"], summary=current + " / CVE-2026-105519")]
+    one = [_event("boannews", [current], fix_available=True)]
+    two = one + [_event("unit42", [current], fix_available=True),
+                 _event("talos", [current, "CVE-2026-145705"], fix_available=True)]
+    assert "fix_status" not in {r["cve"]: r for r in gr.build_cve_items(events, context_events=one)}[current]
+    assert {r["cve"]: r for r in gr.build_cve_items(events, context_events=two)}[current]["fix_status"] == "confirmed"
+
+
+def test_uninformative_lead_sentence_is_dropped_from_the_summary():
+    text = ("A flaw was found in external-secrets-operator. This issue allows privilege escalation when an "
+            "authenticated user configures provider settings.")
+    assert gr._cve_item_text(text).startswith("This issue allows privilege escalation")
+    assert gr._cve_item_text("OpenAM is an access management solution. Versions before 16 allow RCE.").startswith("Versions")
+    assert gr._cve_item_text("A flaw was found in foo.") == "A flaw was found in foo."

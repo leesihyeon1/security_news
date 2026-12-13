@@ -1,7 +1,7 @@
 """이미 게시된 대시보드 JSON에 "수집된 CVE" 목록(cve_items)만 채워 넣는다.
 
 각 파일의 data_status에 적힌 기간을 그대로 써서 events.jsonl에서 목록을 다시 만든다 —
-다른 필드(총평·카드·통계)는 건드리지 않는다. 모델을 부르지 않고 게시(커밋·푸시)도
+다른 필드(총평·카드·통계)는 건드리지 않는다. 상위 CVE의 한국어 정리에만 모델을 한 번 부르고(캐시), 게시(커밋·푸시)는
 하지 않는다. 사용: python scripts/refresh_dashboard_cve_items.py ../boannews_vercel_deploy
 """
 
@@ -24,8 +24,10 @@ def refresh_file(path):
         return None
     since = _parse(status["period_start"])
     events = report.load_events_between(since, _parse(status["period_end"]))
-    rows = report.build_cve_items(events, report.correlate_by_cve(events), context_events=report.load_cve_context(since),
-                                 limit=None)
+    context = report.load_cve_context(since)
+    rows = report.korean_cve_items(
+        report.build_cve_items(events, report.correlate_by_cve(events), context_events=context, limit=None),
+        events, context)
     payload.update(report.public_cve_inventory(rows))
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return len(payload["cve_items"])
