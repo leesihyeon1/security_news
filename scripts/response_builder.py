@@ -71,6 +71,14 @@ def _kql_list(values):
     return "dynamic([{}])".format(", ".join(escaped))
 
 
+def _is_ip(value):
+    try:
+        ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return False
+    return True
+
+
 def _is_noise_ip(value):
     if value in NOISE_IPS:
         return True
@@ -90,6 +98,14 @@ def _collect(block, iocs, text=""):
     def actionable(item):
         assessed = assessments.get(str(item.get("value") or "").lower(), item)
         return assessed.get("role") is None or assessed.get("actionable") is True
+    # 원문이 공격자 출발지(중계·익명화망)로 밝힌 주소. 차단 후보는 아니지만 버리지 않고
+    # 과거 접속 헌팅 목록으로 넘긴다(실측: 표에 18개가 있었는데 대응 화면에 0건이었다).
+    attacker_sources = []
+    for item in block.get("indicator_assessments") or []:
+        value = str(item.get("value") or "").strip()
+        if item.get("role") == "attacker_source" and value and value not in attacker_sources \
+                and not (_is_ip(value) and _is_noise_ip(value)):
+            attacker_sources.append(value)
     iocs = [i for i in iocs if actionable(i)]
     seeds = [seed for seed in block.get("seeds") or []
              if (seed.get("domain") or seed.get("host") or "").lower() not in reference_hosts
@@ -211,6 +227,8 @@ def _collect(block, iocs, text=""):
         provenance[value] = {"role": "observed", "bucket": "observed_hosts"}
     for value in observed_ips:
         provenance[value] = {"role": "observed", "bucket": "observed_ips"}
+    for value in attacker_sources:
+        provenance[value] = {"role": "attacker_source", "bucket": "attacker_sources"}
 
     return {
         "named_ips": ["{} ({})".format(
@@ -225,6 +243,7 @@ def _collect(block, iocs, text=""):
         "hashes": ioc_hashes[:MAX_VALUES_PER_LIST],
         "observed_hosts": observed_hosts[:MAX_VALUES_PER_LIST],
         "observed_ips": observed_ips[:MAX_VALUES_PER_LIST],
+        "attacker_sources": attacker_sources[:MAX_VALUES_PER_LIST],
         "artifacts": artifacts[:20],
         # 요청 경로(/api/v1/agent/)와 원문이 지목한 웹 요청 파일(admin777111777.php)을
         # 같은 헌팅 쿼리로 본다 — 둘 다 "이 주소로의 요청"을 찾는 것이다.
@@ -260,6 +279,29 @@ def _kql_queries(values, primary):
                 "| where {}".format(" or ".join(conditions)),
                 "| project Timestamp, DeviceName, InitiatingProcessFileName,",
                 "          InitiatingProcessCommandLine, RemoteUrl, RemoteIP, RemotePort",
+                "| order by Timestamp desc",
+            ]),
+        })
+
+    source_ips = [value for value in values.get("attacker_sources") or [] if _is_ip(value)]
+    if source_ips:
+        queries.append({
+            "name": "공격자 출발지 IP의 과거 접속",
+            "durable": False,
+            "note": "원문이 공격자 출발지(중계·익명화망)로 밝힌 주소에서 들어온 연결·로그온을 "
+                    "찾습니다. 인터넷에 노출된 서버·장비(VPN·웹 서버)는 MDE 밖일 수 있어 0건이어도 "
+                    "부재의 증거가 아닙니다 — 방화벽·VPN·WAF 접속 기록과 함께 대조합니다.",
+            "query": "\n".join([
+                "let sourceIPs = {};".format(_kql_list(source_ips)),
+                "union",
+                "  (DeviceNetworkEvents | where Timestamp > ago({})".format(LOOKBACK),
+                "   | where RemoteIP in (sourceIPs)",
+                '   | project Timestamp, DeviceName, Kind = "연결", RemoteIP, ActionType,',
+                "             InitiatingProcessFileName),",
+                "  (DeviceLogonEvents | where Timestamp > ago({})".format(LOOKBACK),
+                "   | where RemoteIP in (sourceIPs)",
+                '   | project Timestamp, DeviceName, Kind = "로그온", RemoteIP, ActionType,',
+                "             InitiatingProcessFileName = AccountName)",
                 "| order by Timestamp desc",
             ]),
         })
@@ -418,6 +460,14 @@ def build(block, iocs, primary="", text=""):
                     "있을 수 있으니, 도메인 차단을 우선하고 IP는 함께 쓸 때만 막는다.",
             "values": values["ips"],
         })
+    if values.get("attacker_sources"):
+        blocklists.append({
+            "label": "헌팅 대상 — 공격자 출발지(중계·익명화망)",
+            "note": "원문이 공격자가 접속해 온 출발지로 밝힌 주소다. 주거용 프록시·중계망은 "
+                    "다른 사용자와 공유되고 자주 바뀌어 상시 차단 효과가 짧다 — 지난 VPN·웹·"
+                    "인증 로그에서 이 주소의 접속을 먼저 찾고, 차단은 단기·임시로만 건다.",
+            "values": values["attacker_sources"],
+        })
     if values["named_ips"]:
         blocklists.append({
             "label": "차단 전 확인 — 운영 중인 서비스로 보이는 IP",
@@ -482,8 +532,8 @@ def build(block, iocs, primary="", text=""):
     if found["system_files"]:
         blocklists.append({
             "label": "차단 금지 — 악용된 정상 바이너리",
-            "note": "OS 구성요소다. 차단하면 시스템이 망가진다 — 이상한 경로에서 실행되는지로 "
-                    "봐야 한다(아래 LOLBin 쿼리).",
+            "note": "OS 구성요소·서버 프로세스·업무 프로그램이다. 차단하면 시스템이나 서비스가 "
+                    "멈춘다 — 이상한 경로에서 실행되는지로 봐야 한다(아래 LOLBin 쿼리).",
             "values": found["system_files"],
         })
     if found["paths"] or found["registry"]:

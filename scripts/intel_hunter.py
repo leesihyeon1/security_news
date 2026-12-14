@@ -303,7 +303,8 @@ def analyze(iocs=None, targets=None):
     # 역방향 DNS를 붙일 수 있다. 다만 확인 없이 막으면 안 되는 대상이다(실측:
     # 기사가 C2로 지목한 99.84.67.186이 sellingpartnerapi-eu.amazon.com이었다).
     for ref in references:
-        if ref not in seen:
+        # 서명이 붙은 임시 주소는 곧 만료되고 토큰이 노출된다 — 참고 링크로 쓰지 않는다.
+        if ref not in seen and not common_utils.is_signed_url(ref):
             seen.add(ref)
             unique_refs.append(ref)
     from datetime import datetime, timezone

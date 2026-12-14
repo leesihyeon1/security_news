@@ -207,8 +207,27 @@ def _excerpt(text):
     return head + " … " + "".join(parts)
 
 
+# 대응을 정하는 데 필요한 서술 — 패치 버전, 복구·완화 절차, 권한 상승·유출 경로.
+# 기술 낱말 밀도로만 고르면 이런 문단이 모듈 표·코드에 밀려 빠진다. 실측(2026-12-11,
+# PLUME CASTLE 건 6.5만 자): 24,000자 발췌가 COLDSTART 모듈 표로 채워지고 SharePoint
+# 수정 빌드, NetScaler 재구축 지침, LSASS·SCCM·ADCS 권한 상승 문단이 모두 빠져, 분석이
+# "영향 버전 미기재"라고 쓰고 패치·장비 재구축 조치를 놓쳤다.
+ACTION_RE = re.compile(
+    r"remediat|mitigat|recommend|harden|workaround|\bpatch|security update|cumulative update|"
+    r"fixed in|\bupgrade|\bbuild \d|\bversions? \d|rotate|rebuild|factory reset|reimag|evict|"
+    r"\bdisabl|\bevent id\b|\baudit|"
+    r"privilege|escalat|domain admin|lsass|credential|exfiltrat|\bstag(?:ed|ing)\b|"
+    r"권고|조치|완화|패치|업데이트|빌드|권한\s*상승|자격\s*증명|유출", re.I)
+# 발췌 예산 중 대응 서술에 먼저 떼어 두는 몫.
+ACTION_SHARE = 0.35
+
+
 def evidence_excerpt(text, questions=(), limit=12000):
-    """Keep technical paragraphs for prompts; extraction uses the full document."""
+    """Keep technical paragraphs for prompts; extraction uses the full document.
+
+    예산의 일부(ACTION_SHARE)는 대응 서술(ACTION_RE)이 많은 조각에 먼저 준다. 나머지는
+    예전처럼 기술 낱말·지표·질문 낱말 밀도 순이다.
+    """
     text = str(text or "")
     if len(text) <= limit:
         return text
@@ -217,7 +236,7 @@ def evidence_excerpt(text, questions=(), limit=12000):
     technical = re.compile(r"CVE-\d{4}-\d+|\b[a-f0-9]{64}\b|\.dll\b|\.elf\b|"
                            r"endpoint|command|registry|RunOnce|parse|dictionary|hard-coded|"
                            r"Graph API|permission|scope|port[s]?\b|request|POST|GET|"
-                           r"sample|payload|IOC|indicator|backdoor", re.I)
+                           r"sample|payload|IOC|indicator|backdoor|bypass|\bMFA\b", re.I)
     chunks = []
     start = head_size
     while start < len(text):
@@ -228,11 +247,20 @@ def evidence_excerpt(text, questions=(), limit=12000):
         chunk = text[start:end]
         score = 3 * len(technical.findall(chunk)) + _indicator_count(chunk)
         score += sum(2 for term in terms if term.lower() in chunk.lower())
-        chunks.append((score, start, chunk))
+        chunks.append((score, start, chunk, len(ACTION_RE.findall(chunk))))
         start = end
     selected, remaining = [], max(0, limit - head_size - 120)
-    for _, start, chunk in sorted(chunks, key=lambda row: (-row[0], row[1])):
-        if len(chunk) <= remaining:
+    action_budget = int(remaining * ACTION_SHARE)
+    for _, start, chunk, action in sorted(chunks, key=lambda row: (-row[3], row[1])):
+        if action < 2:
+            break
+        if len(chunk) <= action_budget:
+            selected.append((start, chunk))
+            action_budget -= len(chunk) + 7
+            remaining -= len(chunk) + 7
+    taken = {start for start, _ in selected}
+    for _, start, chunk, _ in sorted(chunks, key=lambda row: (-row[0], row[1])):
+        if start not in taken and len(chunk) <= remaining:
             selected.append((start, chunk))
             remaining -= len(chunk) + 7
     return (text[:head_size] + "\n[...]\n" + "\n[...]\n".join(

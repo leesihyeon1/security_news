@@ -843,6 +843,42 @@ PIPE_CONJUNCTION_RE = re.compile(r"^[ \t]*\|[ ]*(?:or|and)\b", re.M | re.I)
 # join 키에 Timestamp를 그대로 넣으면 두 이벤트의 시각이 같아야 해서 결과가 0건이다.
 TIMESTAMP_JOIN_RE = re.compile(r"\bon\b[^|\n]*\bTimestamp\b")
 
+# MDE가 볼 수 없는 자리를 MDE로 찾는 쿼리 — 문법은 맞아서 형식 검사를 통과하지만
+# 결과가 항상 0건이라 "흔적 없음"으로 읽힌다. 실측(2026-12-11, PLUME CASTLE 건)에서
+# 탐지 패턴 MDE 쿼리 3개가 모두 이런 경우였다.
+#
+# 네트워크 장비 내부 경로 — 장비에는 MDE 센서가 없다. 확실히 장비 고유인 경로만 둔다.
+APPLIANCE_PATH_RE = re.compile(r'"[^"\n]*(?:/flash/|/nsconfig/|/netscaler/|/var/netscaler/)[^"\n]*"', re.I)
+# 웹 서버가 "받은" 요청의 URL 경로는 DeviceNetworkEvents.RemoteUrl에 남지 않는다
+# (RemoteUrl은 단말이 연결한 상대 주소다). IIS·WAF·프록시 로그로 찾아야 한다.
+# 경로 조건이 where 절의 첫 조건일 때만 본다 — 다른 조건과 or로 묶인 쿼리는 나머지
+# 조건(포트·프로세스)으로 결과를 낼 수 있다.
+INBOUND_URL_PATH_RE = re.compile(
+    r'\|\s*where\s+RemoteUrl\s+(?:has|has_any|contains|startswith|endswith|in~?|==|=~|matches\s+regex)'
+    r'\s*\(?\s*@?"/', re.I)
+WEB_SERVER_PROCESS_RE = re.compile(r'"(?:w3wp\.exe|wsmprovhost\.exe|httpd|nginx|tomcat\d*\.exe|java\.exe)"', re.I)
+# 메모리에서 바로 만든 어셈블리(Reflection.Emit 등)는 디스크 파일이 없어 이미지 로드
+# 이벤트로 남지 않는다.
+MEMORY_ONLY_RE = re.compile(r"동적\s*어셈블리|dynamic\s+assembl|reflection\.emit|메모리\s*전용|"
+                            r"memory[- ]only|in-memory|인메모리|파일리스|fileless", re.I)
+
+
+def platform_blind_spot(candidate, query):
+    """MDE가 원리상 볼 수 없는 것을 찾는 쿼리면 그 이유. 아니면 ""."""
+    if APPLIANCE_PATH_RE.search(query):
+        return ("네트워크 장비(NetScaler) 내부 경로입니다 — 장비에는 MDE 센서가 없으니 장비 CLI나 "
+                "벤더 IoC 스캐너로 점검합니다")
+    if "DeviceNetworkEvents" in query and INBOUND_URL_PATH_RE.search(query) \
+            and WEB_SERVER_PROCESS_RE.search(query):
+        return ("웹 서버가 받은 요청의 URL 경로는 DeviceNetworkEvents에 남지 않습니다 — IIS·WAF·"
+                "프록시 로그로 찾습니다")
+    described = " ".join(str(candidate.get(key) or "")
+                         for key in ("label", "what", "why", "reading", "invariant", "note"))
+    if "DeviceImageLoadEvents" in query and MEMORY_ONLY_RE.search(described):
+        return ("메모리에서 만든 어셈블리는 디스크 파일이 없어 이미지 로드 이벤트로 남지 않습니다 — "
+                "메모리 덤프·AMSI 로그로 찾습니다")
+    return ""
+
 
 # KQL은 연산자마다 줄을 바꿔 읽는 언어다. 한 줄로 오면 화면에서 가로로 흘러 아무도
 # 못 읽는다(실측: join과 정규식이 섞인 쿼리 하나가 한 줄에 900자였다). 모델이 줄을
@@ -953,6 +989,9 @@ def validate_kql(candidate):
             return False, "MDE에 없는 열 {}을 씁니다(→ {})".format(wrong, right), {}
     if TIMESTAMP_JOIN_RE.search(query):
         return False, "join을 Timestamp 정확일치로 걸어 결과가 항상 0건입니다", {}
+    blind = platform_blind_spot(candidate, query)
+    if blind:
+        return False, blind, {}
     if query.count('"') % 2:
         return False, "따옴표가 맞지 않습니다", {}
     # 괄호는 문자열 값 안의 것을 빼고 센다. 레지스트리 경로 같은 값에 괄호가 들어가는

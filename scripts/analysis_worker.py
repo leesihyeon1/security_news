@@ -75,7 +75,9 @@ MAX_ITEMS_PER_RUN = 3
 # 5분 주기와 겹치지 않도록 여유를 둔다(실측: 본문 수집 1~2초 + LLM 33초 = 건당 35초 안팎).
 RUN_BUDGET_SECONDS = 210
 
-BODY_MAX_CHARS = 24000
+# 벤더 위협 보고서는 6만 자를 넘는다(실측: Mandiant PLUME CASTLE 6.5만 자). 24,000자에서는
+# 대응 문단을 따로 챙겨도 공격 흐름 서술이 밀려나, 긴 글에만 쓰이는 상한을 올렸다.
+BODY_MAX_CHARS = 32000
 # 이보다 짧으면 원문을 못 읽은 것으로 본다. 실측 분포: 정상 수집은 2,753~37,460자였고
 # 유일한 예외가 봇 차단 페이지(658자)였다.
 BODY_MIN_CHARS = 900
@@ -597,12 +599,48 @@ def mitre_evidence_from_body(text, name, official=""):
     return _clean_evidence(best)
 
 
-def extract_mitre(text):
-    """[MITRE ATT&CK] 섹션의 기법 ID를 공식 카탈로그로 검증해 반환(환각 차단)."""
+def _mitre_ids(text):
+    """[MITRE ATT&CK] 섹션에서 카탈로그에 있는 기법 ID만(이름 대조 전)."""
     match = MITRE_SECTION_RE.search(text or "")
     if not match:
         return []
     return common_utils.validate_attack_techniques(re.findall(r"T\d{4}(?:\.\d{3})?", match.group(1)))
+
+
+def extract_mitre(text):
+    """[MITRE ATT&CK] 섹션의 기법 ID를 공식 카탈로그로 검증해 반환(환각 차단).
+
+    ID가 카탈로그에 있어도 옆에 쓴 기법 이름이 다른 기법이면 이름에 맞춰 고치거나 뺀다
+    (reconcile_attack_labels).
+    """
+    return reconcile_attack_labels(_mitre_ids(text), mitre_evidence(text))[0]
+
+
+def reconcile_attack_labels(ids, parsed):
+    """ID와 LLM이 쓴 기법 이름이 서로 다른 기법이면 이름 쪽 기법으로 바꾼다.
+
+    모델은 이름과 행위 서술은 맞게 쓰고 ID 숫자만 틀리는 일이 잦다(T1021.004를
+    "Pass the Hash"로, T1584.004를 "Network Devices"로 — 실측 최근 30건 중 8건).
+    이름으로 현행 ID를 하나로 찾으면 그 ID로 옮기고, 못 찾으면 그 기법은 뺀다 — 틀린
+    ID를 맞는 것처럼 보여 주는 것보다 하나 덜 보여 주는 편이 낫다.
+    반환: (기법 ID 목록, 고친 ID 기준의 mitre_evidence 사전)
+    """
+    parsed = parsed or {}
+    fixed, kept = dict(parsed), []
+    ids = list(ids or [])
+    for technique_id in ids:
+        info = parsed.get(technique_id) or {}
+        if not re.fullmatch(r"T\d{4}(?:\.\d{3})?", str(technique_id)) or \
+                common_utils.attack_label_matches(technique_id, info.get("name") or ""):
+            if technique_id not in kept:
+                kept.append(technique_id)
+            continue
+        fixed.pop(technique_id, None)
+        replacement = common_utils.resolve_attack_label(info.get("name") or "")
+        if replacement and replacement not in kept and replacement not in ids:
+            kept.append(replacement)
+            fixed[replacement] = dict(info, name=common_utils.attack_display_name(replacement))
+    return kept, fixed
 
 
 MITRE_LABEL_RE = re.compile(r"(T" + BS + "d{4}(?:" + BS + ".\d{3})?)" + BS + "s*" + BS + "(([^)]{2,90})" + BS + ")")
@@ -661,10 +699,9 @@ def build_attack_groups(analysis, ids=None):
     ids를 주면 그것을 쓴다 — 옛 기록은 본문에 [MITRE ATT&CK] 섹션 형식이 달라
     extract_mitre가 못 찾지만, 저장된 기법 목록은 남아 있다.
     """
-    ids = ids or extract_mitre(analysis)
+    ids, parsed = reconcile_attack_labels(ids or _mitre_ids(analysis), mitre_evidence(analysis))
     if not ids:
         return []
-    parsed = mitre_evidence(analysis)
     labels, evidence, used_evidence = {}, {}, set()
     for technique_id in ids:
         info = parsed.get(technique_id) or {}
