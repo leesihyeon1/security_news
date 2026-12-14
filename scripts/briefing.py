@@ -457,8 +457,9 @@ def build(iocs, text="", title="", category="", body="", targets=None, links=Non
             "· {} — {}".format(_host(item.get("url")) or "wikipedia.org",
                                _one_line(item.get("summary"))[:FINDING_CHARS])
             for item in background if _one_line(item.get("summary"))]
-        web_block["references"] = list(dict.fromkeys(
-            list(web_block.get("references") or []) + [item["url"] for item in background]))
+        web_block["references"] = [url for url in dict.fromkeys(
+            list(web_block.get("references") or []) + [item["url"] for item in background])
+            if not common_utils.is_signed_url(url)]
     if web_block:
         block["web"] = web_block
 

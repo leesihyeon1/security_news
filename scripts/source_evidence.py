@@ -17,7 +17,8 @@ CONTEXT_ROLES = {"recon_target", "metadata", "non_public", "reference"}
 ROLE_LABELS = {"c2": "명령·제어 후보", "exfiltration": "유출 수신지 후보",
                "distribution": "유포지 후보", "recon_target": "정찰 대상·차단 제외",
                "metadata": "클라우드 메타데이터·외부 C2 아님", "non_public": "비공인 주소·외부 조회 제외",
-               "unknown": "악성 여부 미확인", "sample": "샘플 해시·출처 대조 필요"}
+               "unknown": "악성 여부 미확인", "sample": "샘플 해시·출처 대조 필요",
+               "attacker_source": "공격자 출발지(중계·익명화망)·과거 접속 헌팅용"}
 ROLE_PATTERNS = {
     "recon_target": re.compile(r"(?:prob(?:e[ds]?|ing)|scann(?:ed|ing)|정찰|탐색).{0,90}(?:hosts?|호스트|domains?|도메인)|(?:정찰|공격)\s*대상", re.I),
     "exfiltration": re.compile(r"(?:exfiltrat\w*|유출|탈취).{0,100}(?:to|via|수신지|전송지|목적지|webhook)|(?:send|sent|post|upload|전송)\w*.{0,100}(?:credential|secret|token|environment|process\.env|data|자격\s*증명|토큰|환경\s*변수).{0,100}(?:to|via|수신지|전송지|목적지|webhook|endpoint)|(?:exfiltration|유출)\s*(?:endpoint|url|server|address|주소)", re.I),
@@ -31,6 +32,49 @@ SUFFIX_ROLE_PATTERNS = {
         r"lure\s*(?:urls?|domains?|pages?|sites?)|fake\s+(?:captcha|verification)\s+pages?|"
         r"미끼\s*(?:페이지|도메인|URL|주소)|유포지", re.I),
 }
+
+
+# IOC 표의 "설명" 칸. 표는 본문으로 펼치면 "| 값 | 설명 | 다음 값 |"이 되는데, 문장
+# 앞뒤만 보던 판정은 이 칸을 못 읽었다. 실측(2026-12-11, PLUME CASTLE 건): 원문 표가
+# IP 18개를 모두 "Suspected Obfuscation Network IP"로 설명했는데 전부 "악성 여부
+# 미확인"으로 남아 대응 화면에 한 건도 나오지 않았다.
+#
+# attacker_source(공격자 출발지)는 차단 후보(ATTACK_ROLES)가 아니다. 주거용 프록시·
+# 중계망(ORB) 주소는 다른 사용자와 공유되고 자주 바뀌어, 상시 차단보다 지난 접속
+# 기록을 찾는 데 쓴다. 앞에서부터 보고 처음 맞는 역할을 쓴다 — "C2 proxy"는 C2다.
+TABLE_ROLE_PATTERNS = (
+    ("c2", re.compile(r"command[- ]and[- ]control|\bC2\b|\bC&C\b|beacon", re.I)),
+    ("exfiltration", re.compile(r"exfil", re.I)),
+    ("distribution", re.compile(r"payload\s+(?:host|server|deliver)|download|distribution|"
+                                r"\bdelivery\b|staging\s+server|phishing|lure", re.I)),
+    ("attacker_source", re.compile(r"obfuscation\s+network|\bORB\b|operational\s+relay|relay|proxy|"
+                                   r"\bVPN\b|anonymi[sz]|exit\s+node|scann|exploitation\s+(?:source|IP)|"
+                                   r"source\s+IP|residential", re.I)),
+)
+# 설명 칸이 아니라 다른 값이 오면 거기서 멈춘다(표의 다음 행).
+TABLE_VALUE_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}|\b[a-f0-9]{32,64}\b|"
+                            r"[a-z0-9-]+\.[a-z]{2,}(?:/|\s*$)", re.I)
+# 종류만 적은 칸("IPv4", "Domain")은 설명이 아니니 건너뛴다.
+TABLE_TYPE_CELL_RE = re.compile(r"^(?:ipv?[46]?(?:\s+address)?|domain|url|hostname|md5|sha-?1|sha-?256|"
+                                r"network|type|indicator)$", re.I)
+
+
+def _table_role(text, end):
+    """값 바로 뒤 표 칸의 설명으로 정한 (역할, 설명). 표가 아니거나 못 정하면 ("", "")."""
+    following = text[end:end + 240]
+    if not re.match(r"\s*\|", following):
+        return "", ""
+    for cell in following.split("|")[1:3]:
+        cell = cell.strip()
+        if not cell or TABLE_TYPE_CELL_RE.match(cell):
+            continue
+        if TABLE_VALUE_RE.search(cell):
+            return "", ""
+        for role, pattern in TABLE_ROLE_PATTERNS:
+            if pattern.search(cell):
+                return role, cell
+        return "", ""
+    return "", ""
 
 
 def _plain(value):
@@ -69,6 +113,12 @@ def assess_iocs(iocs, documents):
                 boundary = text.rfind(". ", 0, mention.start())
                 start = max(boundary + 2 if boundary >= 0 else 0, mention.start() - 500, 0)
                 prefix = text[start:mention.start()]
+                table_role, cell = _table_role(text, mention.end())
+                if table_role:
+                    # 표 설명 칸은 그 값만을 가리킨다 — 앞 문장보다 구체적인 근거다.
+                    matches.append({"role": table_role, "source_url": doc.get("url") or "",
+                                    "evidence": "원문 IOC 표 설명: {} — {}".format(value, cell[:160])})
+                    continue
                 candidates = [(m.start(), role) for role, pattern in ROLE_PATTERNS.items()
                               for m in pattern.finditer(prefix)]
                 if not candidates:

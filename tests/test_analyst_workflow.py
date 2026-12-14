@@ -111,6 +111,20 @@ def test_evidence_excerpt_keeps_late_indicators_and_question_terms():
     assert primary_sources.evidence_excerpt("짧은 글", limit=4000) == "짧은 글"
 
 
+def test_evidence_excerpt_reserves_room_for_patch_and_escalation_paragraphs():
+    # 기술 낱말이 빽빽한 모듈 표가 예산을 다 먹어도 대응·권한 상승 서술은 남아야 한다
+    table = "\n".join("Module{0} request command payload endpoint backdoor port {0}.dll".format(i) * 8
+                      for i in range(60))
+    narrative = ("The actor read LSASS memory and escalated privileges from SCCM service accounts "
+                 "to Domain Admin.\n"
+                 "Remediation: apply the cumulative update, build 16.0.19725.20434 or later, then "
+                 "rotate credentials and rebuild compromised appliances.\n")
+    text = "Intro. " * 400 + "\n" + table + "\n" + narrative
+    excerpt = primary_sources.evidence_excerpt(text, limit=8000)
+    assert len(excerpt) <= 8000
+    assert "16.0.19725.20434" in excerpt and "Domain Admin" in excerpt
+
+
 def test_extract_html_keeps_the_whole_document_and_hash_rows():
     paragraphs = "".join("<p>{} {}</p>".format("Background paragraph about the campaign.", i) * 3
                          for i in range(120))

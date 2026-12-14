@@ -432,7 +432,7 @@ def analyze(targets=None, answered=(), open_questions=None):
             return None
     seen, unique = set(), []
     for link in references:
-        if link not in seen:
+        if link not in seen and not common_utils.is_signed_url(link):
             seen.add(link)
             unique.append(link)
     return {

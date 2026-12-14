@@ -48,6 +48,17 @@ SYSTEM_BINARIES = {
     "msbuild.exe", "installutil.exe", "regasm.exe", "regsvcs.exe", "odbcconf.exe",
     "control.exe", "mmc.exe", "werfault.exe", "searchindexer.exe", "onedrive.exe",
     "msmpeng.exe", "securityhealthservice.exe", "wuauclt.exe", "taskhostw.exe",
+    # 공격이 숨어든 정상 서버·핵심 프로세스. 실측(2026-12-11, PLUME CASTLE 건):
+    # 메모리 상주 악성코드가 자리 잡은 IIS 작업자(w3wp.exe)와 WinRM 호스트
+    # (wsmprovhost.exe)가 "차단·헌팅 후보 파일명"으로 나갔다 — 막으면 웹 서비스가 멈춘다.
+    "w3wp.exe", "wsmprovhost.exe", "lsass.exe", "winlogon.exe", "services.exe",
+    "csrss.exe", "wininit.exe", "smss.exe", "spoolsv.exe", "sihost.exe",
+    "runtimebroker.exe", "wmiprvse.exe", "inetinfo.exe", "sqlservr.exe",
+    # 악성 문서·피싱의 부모 프로세스로 자주 등장하는 업무 프로그램(실측: winword.exe가
+    # 차단 후보로 나간 기록이 있다).
+    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe",
+    "msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe", "teams.exe",
+    "notepad.exe", "java.exe", "javaw.exe", "node.exe",
 }
 # 너무 흔해서 그 자체로는 탐지가 안 되는 이름 — 참고로만 남긴다.
 GENERIC_FILENAMES = {"1.bat", "a.exe", "setup.exe", "install.exe", "update.exe",
@@ -260,6 +271,15 @@ def has_enough_material(found):
     return concrete > 0 or len(found["behaviours"]) >= 2
 
 
+def _location_branch(table, column, variable, kind):
+    from response_builder import LOOKBACK
+
+    return ["{} | where Timestamp > ago({})".format(table, LOOKBACK),
+            "| where {} has_any ({})".format(column, variable),
+            '| project Timestamp, DeviceName, Kind = "{}", Detail = {},'.format(kind, column),
+            "          InitiatingProcessFileName"]
+
+
 def kql_from_artifacts(found):
     """뽑은 값으로 만드는 탐지 쿼리. 값이 없는 쿼리는 만들지 않는다."""
     from response_builder import _kql_list, LOOKBACK
@@ -309,24 +329,34 @@ def kql_from_artifacts(found):
         })
 
     if found["registry"] or found["paths"]:
-        values = (found["registry"] + found["paths"])[:MAX_ITEMS]
+        # 파일 경로는 파일 테이블에서만, 레지스트리 키는 레지스트리 테이블에서만 찾는다.
+        # 실측(2026-12-11): "/etc/httpd.conf", "/var/python"을 RegistryKey에서 찾는
+        # 쿼리가 나갔다 — 맞을 수 없는 조건이 0건을 "흔적 없음"처럼 보이게 한다.
+        paths = found["paths"][:MAX_ITEMS]
+        registry = found["registry"][:MAX_ITEMS]
+        lets, branches = [], []
+        if paths:
+            lets.append("let filePaths = {};".format(_kql_list(paths)))
+            branches.append(_location_branch("DeviceFileEvents", "FolderPath", "filePaths", "파일"))
+        if registry:
+            lets.append("let registryKeys = {};".format(_kql_list(registry)))
+            branches.append(_location_branch("DeviceRegistryEvents", "RegistryKey", "registryKeys", "레지스트리"))
+        if len(branches) == 1:
+            body = branches[0]
+        else:
+            body = ["union",
+                    "  (" + "\n   ".join(branches[0]) + "),",
+                    "  (" + "\n   ".join(branches[1]) + ")"]
+        note = "기사가 특정한 위치다. 그 자리에 무언가 생겼는지로 감염 단말을 찾는다."
+        if any(path.startswith("/") for path in paths):
+            note += (" 리눅스 경로는 MDE 센서가 설치된 리눅스 서버에서만 잡힌다 — 네트워크 "
+                     "장비(VPN·로드밸런서·방화벽) 안의 파일은 이 쿼리로 볼 수 없으니 장비 "
+                     "CLI나 벤더 점검 도구로 확인한다.")
         queries.append({
             "name": "본문에 나온 경로·레지스트리 키 흔적",
             "durable": False,
-            "note": "기사가 특정한 위치다. 그 자리에 무언가 생겼는지로 감염 단말을 찾는다.",
-            "query": "\n".join([
-                "let locations = {};".format(_kql_list(values)),
-                "union",
-                "  (DeviceFileEvents | where Timestamp > ago({})".format(LOOKBACK),
-                "   | where FolderPath has_any (locations)",
-                '   | project Timestamp, DeviceName, Kind = "파일", Detail = FolderPath,',
-                "             InitiatingProcessFileName),",
-                "  (DeviceRegistryEvents | where Timestamp > ago({})".format(LOOKBACK),
-                "   | where RegistryKey has_any (locations)",
-                '   | project Timestamp, DeviceName, Kind = "레지스트리", Detail = RegistryKey,',
-                "             InitiatingProcessFileName)",
-                "| order by Timestamp desc",
-            ]),
+            "note": note,
+            "query": "\n".join(lets + body + ["| order by Timestamp desc"]),
         })
 
     for behaviour in found["behaviours"]:

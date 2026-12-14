@@ -478,6 +478,122 @@ def group_attack_techniques(technique_ids, labels=None):
     return grouped
 
 
+# ID와 이름의 대조에 쓰지 않는 낱말 — 기법 이름 여럿에 두루 붙어 서로 다른 기법을
+# 같은 것으로 보이게 만든다("Windows Service"와 "Windows Command Shell").
+ATTACK_NAME_STOPWORDS = {
+    "the", "and", "for", "via", "over", "with", "from", "into", "using", "windows",
+    "linux", "macos", "unix", "system", "systems",
+}
+
+
+def _attack_name_key(text):
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+# ATT&CK 공식 이름이 풀어 쓴 약어. 약어로 쓴 맞는 이름("Event Triggered Execution:
+# WMI" = T1546.003 Windows Management Instrumentation Event Subscription)을 틀렸다고
+# 보지 않게 펼쳐서 대조한다.
+ATTACK_NAME_ABBREVIATIONS = {
+    "wmi": "windows management instrumentation", "rdp": "remote desktop protocol",
+    "com": "component object model", "dcom": "distributed component object model",
+    "smb": "smb admin shares", "lsa": "lsa secrets", "lsass": "lsass memory",
+    "dns": "dns", "uac": "bypass user account control", "ntds": "ntds",
+    "adcs": "steal or forge authentication certificates", "mfa": "multi-factor authentication",
+    "ssp": "security support provider", "gpo": "group policy modification",
+    "vnc": "vnc", "ssh": "ssh", "efi": "system firmware", "uefi": "system firmware",
+}
+
+
+def _attack_name_tokens(text):
+    tokens = set()
+    text = str(text or "").lower()
+    text += " " + " ".join(ATTACK_NAME_ABBREVIATIONS.get(word, "")
+                           for word in re.findall(r"[a-z0-9]+", text))
+    for word in re.findall(r"[a-z0-9]+", text):
+        if len(word) < 3 or word in ATTACK_NAME_STOPWORDS:
+            continue
+        # 복수형 차이(Services/Service)만 맞춘다. Access처럼 ss로 끝나는 낱말은 그대로.
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        tokens.add(word)
+    return tokens
+
+
+def attack_label_matches(technique_id, label):
+    """LLM이 기법 ID 옆에 쓴 이름이 그 ID의 공식 이름을 가리키는가.
+
+    실측(2026-12-11, PLUME CASTLE 건): ID는 카탈로그에 있는 진짜 값이었지만 이름은
+    다른 기법이었다 — "T1021.004 (Pass the Hash)"(공식: SSH), "T1055.012 (Memory
+    Module)"(공식: Process Hollowing). ID만 검증하면 화면에는 맞는 이름과 틀린 ID가
+    같이 나간다. 우리말로 옮긴 이름은 공식 영문 이름과 낱말로 대조할 수 없어 맞는
+    것으로 둔다.
+    """
+    technique_id = str(technique_id or "").upper().strip()
+    label = clean_text(label)
+    official = attack_technique_name(technique_id)
+    if not official or not label or re.search(r"[가-힣]", label) \
+            or not re.search(r"[A-Za-z]{3,}", label):
+        return True
+    head, _, tail = label.rpartition(":")
+    name = (tail or label).strip()
+    if _attack_name_tokens(name) & _attack_name_tokens(official):
+        return True
+    # 하위 기법에 상위 기법 이름만 쓴 경우("Signed Binary Proxy Execution" → T1218.010)
+    parent = attack_technique_name(technique_id.split(".")[0]) if "." in technique_id else ""
+    return bool(parent and not head.strip()
+                and _attack_name_tokens(name) & _attack_name_tokens(parent))
+
+
+def resolve_attack_label(label):
+    """기법 이름("상위 기법: 하위 기법" 또는 이름 하나)에 맞는 현행 기법 ID. 못 정하면 "".
+
+    카탈로그에는 폐기된 옛 ID(T1075 Pass the Hash)와 모바일 행렬 기법도 같은 이름으로
+    들어 있다. 전술 매핑이 있는(엔터프라이즈) 것을 먼저, 그중 하위 기법 ID를 고른다.
+    그래도 하나로 줄지 않으면 고르지 않는다 — 틀린 ID를 다른 틀린 ID로 바꾸지 않는다.
+    """
+    data = _load_intel("attack_techniques") or {}
+    catalog = data.get("techniques") or {}
+    tactics = data.get("tactics") or {}
+    label = clean_text(label)
+    if not catalog or not label:
+        return ""
+    head, _, tail = label.rpartition(":")
+    name_key, head_key = _attack_name_key(tail or label), _attack_name_key(head)
+
+    def pick(ids):
+        ids = [tid for tid in ids if tactics.get(tid)] or list(ids)
+        if len(ids) > 1:
+            subs = [tid for tid in ids if "." in tid]
+            ids = subs if len(subs) == 1 else ids
+        return ids[0] if len(ids) == 1 else ""
+
+    exact = [tid for tid, name in catalog.items() if _attack_name_key(name) == name_key]
+    if not head_key:
+        return pick(exact)
+    parents = [tid for tid, name in catalog.items()
+               if "." not in tid and _attack_name_key(name) == head_key]
+    under = [tid for tid in exact if tid.split(".")[0] in parents]
+    if under:
+        return pick(under)
+    # 앞부분이 전술 이름("Lateral Movement: Pass the Hash")이면 뒷부분만으로 찾는다.
+    found = pick(exact)
+    if found:
+        return found
+    # 하위 기법 이름은 카탈로그에 없지만 상위 기법은 맞다("Process Injection: Memory
+    # Module") — 상위 기법으로 올린다.
+    return pick(parents)
+
+
+def attack_display_name(technique_id):
+    """화면용 공식 이름. 하위 기법은 "상위: 하위"로 붙인다("Network Devices"만으로는 모른다)."""
+    technique_id = str(technique_id or "").upper().strip()
+    name = attack_technique_name(technique_id)
+    if name and "." in technique_id:
+        parent = attack_technique_name(technique_id.split(".")[0])
+        return "{}: {}".format(parent, name) if parent else name
+    return name
+
+
 def validate_attack_techniques(candidates):
     """LLM이 제시한 ATT&CK 기법 ID 후보를 공식 카탈로그로 검증해 환각을 차단.
 
@@ -621,6 +737,18 @@ NON_TLD_FILE_EXTENSIONS = {
 }
 HOSTNAME_RE = re.compile(
     r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$", re.I)
+
+
+# 서명이 붙은 임시 다운로드 주소 — 몇 분 뒤 만료되고, 서명·세션 토큰 자체가 남의
+# 자격 증명 조각이다. 실측(2026-12-11): OTX 펄스 참고 링크로 들어온 S3 서명 주소
+# (X-Amz-Credential·X-Amz-Security-Token 포함, 만료 1,134초)가 공개 화면에 그대로 실렸다.
+SIGNED_URL_RE = re.compile(
+    r"[?&](?:amp;)?(?:X-Amz-(?:Signature|Credential|Security-Token)|X-Goog-(?:Signature|Credential)|"
+    r"Signature|sig|Key-Pair-Id|AWSAccessKeyId)=", re.I)
+
+
+def is_signed_url(url):
+    return bool(SIGNED_URL_RE.search(str(url or "")))
 
 
 def host_from_indicator(value):
