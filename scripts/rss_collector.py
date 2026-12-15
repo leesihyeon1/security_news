@@ -53,6 +53,10 @@ MAX_STORED_SENT_IDS = 1500
 # 분석 없이 적재하되 알림은 보류한다.
 ENRICH_MAX_ATTEMPTS = 3
 BODY_MAX_CHARS = 20000
+# IOC 표(해시 목록)는 연구 글 맨 끝에 붙는다. 본문 20,000자 제한에 잘려 해시를 통째로 놓쳤다
+# (Microsoft 보안 블로그 실측: 33,709자 중 해시 38개가 모두 22,146자 뒤, 90일간 잘린 기사 146건).
+# 분류·긴급도·자산 매칭은 지금처럼 본문(20,000자)을 쓰고, IOC만 원문 전체(ioc_text)에서 뽑는다.
+IOC_TEXT_MAX_CHARS = 200000
 MIN_BODY_CHARS_FOR_FULL_CLASSIFICATION = 300
 DEFAULT_MAX_ITEMS = 5
 REQUEST_HEADERS = {
@@ -301,41 +305,64 @@ def fetch_article_body(feed, url, article=None):
     # select_one으로 첫 조각만 가져오면 본문이 잘려버리므로 매칭되는 조각을 전부 합친다.
     containers = soup.select(feed["body_selector"]) if feed.get("body_selector") else []
     if not containers:
-        # <article>가 없는 사이트(Unit 42 등)는 <main>을 쓴다 — 없으면 본문을 못 받아 IOC가 0건이었다.
-        article_node = soup.find("article") or soup.find("main")
+        article_node = main_content_node(soup)
         containers = [article_node] if article_node is not None else []
     if containers:
         if article is not None:
             article["ioc_images"] = ioc_image_ocr.article_images(containers, url)
-        text = " ".join(container.get_text(" ", strip=True) for container in containers)
-        return common_utils.clean_text(text)[:BODY_MAX_CHARS]
+        text = common_utils.clean_text(" ".join(container.get_text(" ", strip=True) for container in containers))
+        if article is not None:
+            article["ioc_text"] = text[:IOC_TEXT_MAX_CHARS]
+        return text[:BODY_MAX_CHARS]
 
     print("[-] 본문 컨테이너를 찾지 못해 RSS 내용으로 대체합니다: {}".format(url))
     return ""
 
 
+def main_content_node(soup):
+    """본문 선택자가 없는 사이트의 본문 위치.
+
+    가장 긴 <article>을 쓰되, 그것이 <main>의 절반도 안 되면 <main>을 쓴다. 첫 <article>만 보면
+    관련 글 카드(Microsoft·SentinelOne 블로그: 88~360자)를 본문으로 잡아 IOC 표를 통째로 놓쳤고,
+    <article>가 없는 사이트(Unit 42 등)는 <main>이 없으면 본문을 못 받아 IOC가 0건이었다.
+    """
+    articles = soup.find_all("article")
+    best = max(articles, key=lambda node: len(node.get_text(" ", strip=True)), default=None)
+    main = soup.find("main")
+    if best is None:
+        return main
+    if main is not None and len(best.get_text(" ", strip=True)) * 2 < len(main.get_text(" ", strip=True)):
+        return main
+    return best
+
+
+def _chosen_body(article, source, text):
+    """고른 본문을 기록한다. 본문은 BODY_MAX_CHARS로 자르고, IOC용 원문(ioc_text)은 자르지 않고 둔다."""
+    article["body_source"] = source
+    article["ioc_text"] = text[:IOC_TEXT_MAX_CHARS]
+    return text[:BODY_MAX_CHARS]
+
+
 def resolve_body(feed, article):
     """기사 본문을 우선하되 짧은 차단/안내문은 RSS 전문보다 우선하지 않는다."""
-    scraped = ""
+    scraped = scraped_full = ""
     if feed.get("fetch_body"):
         scraped = fetch_article_body(feed, article["link"], article)
+        scraped_full = article.pop("ioc_text", "") or scraped
         if len(scraped) >= MIN_BODY_CHARS_FOR_FULL_CLASSIFICATION:
-            article["body_source"] = "article"
-            return scraped
-    for field, source in (("content_html", "rss_content"), ("summary_html", "rss_summary")):
-        body = html_to_text(article.get(field))[:BODY_MAX_CHARS]
-        if len(body) >= MIN_BODY_CHARS_FOR_FULL_CLASSIFICATION:
-            article["body_source"] = source
-            return body
+            return _chosen_body(article, "article", scraped_full)
+    texts = [(html_to_text(article.get(field)), source)
+             for field, source in (("content_html", "rss_content"), ("summary_html", "rss_summary"))]
+    for text, source in texts:
+        if len(text) >= MIN_BODY_CHARS_FOR_FULL_CLASSIFICATION:
+            return _chosen_body(article, source, text)
     if scraped:
-        article["body_source"] = "article"
-        return scraped
-    for field, source in (("content_html", "rss_content"), ("summary_html", "rss_summary")):
-        body = html_to_text(article.get(field))[:BODY_MAX_CHARS]
-        if body:
-            article["body_source"] = source
-            return body
+        return _chosen_body(article, "article", scraped_full)
+    for text, source in texts:
+        if text:
+            return _chosen_body(article, source, text)
     article["body_source"] = "title_only"
+    article["ioc_text"] = ""
     return ""
 
 
@@ -571,8 +598,9 @@ def collect_feed(feed, dry_run=False, enrich_enabled=True, limit=None):
         article["body"] = resolve_body(feed, article)
         article["published_at"] = parse_rss_datetime(article["pub_date"])
         article["cves"] = common_utils.extract_cves(article["title"], article["body"])
-        article["iocs"] = common_utils.extract_iocs(article["body"])
-        article["ioc_article"] = ioc_feed.article_iocs(article["body"], article["link"])
+        ioc_text = article.get("ioc_text") or article["body"]
+        article["iocs"] = common_utils.extract_iocs(ioc_text)
+        article["ioc_article"] = ioc_feed.article_iocs(ioc_text, article["link"])
         article["attack_techniques"] = common_utils.extract_attack_techniques(article["title"], article["body"])
 
     epss_scores = common_utils.fetch_epss_scores(
