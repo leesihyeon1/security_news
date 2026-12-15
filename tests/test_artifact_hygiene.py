@@ -44,3 +44,9 @@ def test_signed_temporary_urls_are_recognised():
     assert common_utils.is_signed_url("https://acct.blob.core.windows.net/c/f?sv=2024&sig=abc")
     assert not common_utils.is_signed_url("https://cloud.google.com/blog/topics/threat-intelligence/x")
     assert not common_utils.is_signed_url("https://example.com/search?q=signature")
+
+
+def test_windows_component_dlls_named_in_bypass_descriptions_are_not_block_candidates():
+    found = artifact_extractor.extract("The implant patches amsi.dll and loads secur32.dll before dropping evil_sspi.dll.")
+    assert found["attacker_files"] == ["evil_sspi.dll"]
+    assert {"amsi.dll", "secur32.dll"} <= set(found["system_files"])

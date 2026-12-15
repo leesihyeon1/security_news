@@ -59,11 +59,62 @@ TABLE_TYPE_CELL_RE = re.compile(r"^(?:ipv?[46]?(?:\s+address)?|domain|url|hostna
                                 r"network|type|indicator)$", re.I)
 
 
+# 칸 구분자 없이 펼쳐진 표에서 지표 값을 찾는 식. 수집기 본문은 표를 "값 설명 값 설명"
+# 으로 이어 붙인다(실측 2026-12-15, PLUME CASTLE 재분석: "104.175.8.179 Suspected
+# Obfuscation Network IP 104.190.218.248 …" — "|"가 없어 표 칸 판정이 한 건도 안 맞았다).
+FLAT_VALUE_RE = re.compile(r"(?<![\w.])(?:\d{1,3}(?:\.\d{1,3}){3}|[a-f0-9]{64}|[a-f0-9]{40}|[a-f0-9]{32}|"
+                           r"(?:[a-z0-9-]+\.)+(?:com|net|org|io|info|biz|xyz|top|ru|cn|cc|me|co|online|site|"
+                           r"shop|live|app|dev|link|club|pro|us|uk|de))(?![\w])", re.I)
+# 문장이 아니라 표 칸으로 볼 수 있는 설명 — 짧고, 문장 끝·연결어가 없다. "1.2.3.4 and
+# the C2 at 5.6.7.8" 같은 문장 조각이 C2 설명으로 읽히지 않게 연결어를 막는다.
+FLAT_CELL_MAX_CHARS = 70
+FLAT_CELL_STOPWORDS_RE = re.compile(r"\b(?:and|or|the|to|from|via|at|is|was|were|are|by|which|that|"
+                                    r"with|then|also|this|these|its)\b", re.I)
+
+
+def _flat_cells(text):
+    """펼쳐진 표의 설명 칸 — 서로 다른 지표 값 둘 이상 뒤에 똑같이 붙은 짧은 설명.
+
+    한 번만 나온 설명은 쓰지 않는다. 같은 설명이 여러 값 뒤에 되풀이되는 것이 표의 한
+    열이라는 근거다 — 본문 문장은 그렇게 되풀이되지 않는다.
+    """
+    cached = _FLAT_CACHE.get(id(text))
+    if cached is not None and cached[0] is text:
+        return cached[1]
+    seen = {}
+    matches = list(FLAT_VALUE_RE.finditer(text))
+    for current, nxt in zip(matches, matches[1:]):
+        cell = text[current.end():nxt.start()].strip()
+        if not (3 <= len(cell) <= FLAT_CELL_MAX_CHARS) or ". " in cell or FLAT_CELL_STOPWORDS_RE.search(cell):
+            continue
+        seen.setdefault(cell, set()).add(current.group(0).lower())
+    cells = sorted((cell for cell, values in seen.items() if len(values) >= 2), key=len, reverse=True)
+    _FLAT_CACHE.clear()
+    _FLAT_CACHE[id(text)] = (text, cells)
+    return cells
+
+
+_FLAT_CACHE = {}
+
+
+def _flat_table_role(text, end):
+    following = text[end:end + FLAT_CELL_MAX_CHARS + 2].lstrip()
+    for cell in _flat_cells(text):
+        # 표의 마지막 행은 뒤에 다음 값이 없고 바로 다음 제목이 붙는다("… Network IP
+        # Table 3: …"). 이미 열로 확인된 설명으로 시작하는지만 본다.
+        if following.startswith(cell) and not re.match(r"[\w.]", following[len(cell):len(cell) + 1]):
+            for role, pattern in TABLE_ROLE_PATTERNS:
+                if pattern.search(cell):
+                    return role, cell
+            return "", ""
+    return "", ""
+
+
 def _table_role(text, end):
     """값 바로 뒤 표 칸의 설명으로 정한 (역할, 설명). 표가 아니거나 못 정하면 ("", "")."""
     following = text[end:end + 240]
     if not re.match(r"\s*\|", following):
-        return "", ""
+        return _flat_table_role(text, end)
     for cell in following.split("|")[1:3]:
         cell = cell.strip()
         if not cell or TABLE_TYPE_CELL_RE.match(cell):
@@ -235,8 +286,10 @@ def extract_report_iocs(text, limit=200):
 
 
 def display_iocs(iocs):
+    # 공격자 출발지는 차단 후보가 아니지만 원문이 공격 인프라로 밝힌 값이라 기사 지표로
+    # 보여 준다. IOC 피드는 actionable·해시만 싣기 때문에 차단 목록으로 새지 않는다.
     return [i for i in iocs or [] if str(i.get("type") or "").lower() not in NETWORK_KINDS
-            or i.get("actionable") is True]
+            or i.get("actionable") is True or i.get("role") == "attacker_source"]
 
 
 @analysis_trace.step("판정된 IOC로 조사 대상 제한", kind="validation", inputs=("targets", "assessed"))

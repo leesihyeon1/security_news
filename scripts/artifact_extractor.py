@@ -59,6 +59,12 @@ SYSTEM_BINARIES = {
     "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe",
     "msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe", "teams.exe",
     "notepad.exe", "java.exe", "javaw.exe", "node.exe",
+    # 악성코드가 우회·악용 대상으로 언급하는 윈도 구성 DLL(실측 2026-12-15: PLUME 재분석에서
+    # AMSI 우회 설명의 amsi.dll이 차단 후보로 나갔다 — 막으면 백신 검사가 멈춘다).
+    "amsi.dll", "kernelbase.dll", "advapi32.dll", "secur32.dll", "sspicli.dll", "lsasrv.dll",
+    "samlib.dll", "crypt32.dll", "bcrypt.dll", "clr.dll", "mscoree.dll", "mscorlib.dll",
+    "system.management.automation.dll", "wininet.dll", "winhttp.dll", "ws2_32.dll",
+    "dbghelp.dll", "comsvcs.dll", "shell32.dll", "ole32.dll", "combase.dll",
 }
 # 너무 흔해서 그 자체로는 탐지가 안 되는 이름 — 참고로만 남긴다.
 GENERIC_FILENAMES = {"1.bat", "a.exe", "setup.exe", "install.exe", "update.exe",
