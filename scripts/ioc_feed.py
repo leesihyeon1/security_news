@@ -297,11 +297,17 @@ def threat_types(item, text):
     return sorted(found)
 
 
+ARTICLE_IOC_LIMIT = 300
+
+
 def article_iocs(text, url):
     """Look for context in the source body before the collector discards it."""
     if not text:
         return []
-    rows = [row for row in source_evidence.extract_report_iocs(text, limit=80) if indicator(row) and _parsable(row)]
+    # 추출은 URL·도메인을 먼저, 해시를 나중에 담는다 — 80개로 자르면 도메인이 많은 글(Check Point 실측 176개)에서
+    # 해시가 잘렸다. 원문 전체를 읽는 만큼 넉넉히 받고, 실을지는 아래 역할 판정이 정한다.
+    rows = [row for row in source_evidence.extract_report_iocs(text, limit=ARTICLE_IOC_LIMIT)
+            if indicator(row) and _parsable(row)]
     rows, _ = source_evidence.filter_iocs(rows, [url])
     assessed = source_evidence.assess_iocs(rows, [{"url": url, "text": text}])
     explicit = _explicit_values(text)
@@ -358,7 +364,8 @@ def records(events_path, oldest, include_all=False, backfill_path=None):
             yield row
             continue
         extra = backfill.get(row.get("url"))
-        if extra and "ioc_article" not in row:
+        # 원문 전체를 다시 읽은 결과(full_text)는 수집 때 잘린 본문에서 뽑은 값보다 우선한다.
+        if extra and ("ioc_article" not in row or extra.get("full_text")):
             row = dict(row, ioc_article=extra.get("ioc_article") or [],
                        ioc_images=extra.get("ioc_images") or row.get("ioc_images") or [])
         if row.get("iocs") or row.get("ioc_article") or row.get("ioc_images"):

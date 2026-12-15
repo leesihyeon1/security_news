@@ -98,6 +98,8 @@ def item_content_text(item):
 
 
 POST_BODY_MAX_CHARS = 20000
+# IOC 목록은 글 맨 끝에 붙는다 — 본문 제한(20,000자)과 상관없이 IOC는 원문 전체에서 뽑는다.
+IOC_TEXT_MAX_CHARS = 200000
 
 
 def fetch_post_body(url):
@@ -124,7 +126,8 @@ def fetch_post_body(url):
     if container is None:
         print(f"[-] 본문 컨테이너를 찾지 못해 피드 요약으로 대체합니다: {url}")
         return ""
-    return common_utils.clean_text(container.get_text(" ", strip=True))[:POST_BODY_MAX_CHARS]
+    # 원문 전체를 돌려준다. 분류·긴급도용 본문은 호출하는 쪽에서 POST_BODY_MAX_CHARS로 자른다.
+    return common_utils.clean_text(container.get_text(" ", strip=True))[:IOC_TEXT_MAX_CHARS]
 
 
 def parse_rss_datetime(value):
@@ -213,12 +216,13 @@ def main():
         email_subject = f"[ASEC 인텔리전스 알림] {title}"
         email_body = f"📌 제목: {title}\n🔗 링크: {tracked_link}"
 
-        content_text = fetch_post_body(link) or item_content_text(post)
+        full_text = fetch_post_body(link) or item_content_text(post)
+        content_text = full_text[:POST_BODY_MAX_CHARS]
         published_at = parse_rss_datetime(item_text(post, "pubDate"))
 
         # 리포트 본문에서 CVE·IOC·ATT&CK 기법 추출 후 EPSS(악용 확률)와 연계하여 긴급도 분류 (P1/P2/P3)
         extracted_cves = common_utils.extract_cves(title, content_text)
-        iocs = common_utils.extract_iocs(content_text)
+        iocs = common_utils.extract_iocs(full_text)
         attack_techniques = common_utils.extract_attack_techniques(title, content_text)
         epss_scores = common_utils.fetch_epss_scores(extracted_cves)
         triage = common_utils.classify_urgency(

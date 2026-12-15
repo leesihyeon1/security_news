@@ -6,6 +6,10 @@
 data/ioc_backfill.jsonl에 따로 두고, ioc_feed가 같은 기사(URL)를 읽을 때 이 결과를 우선한다.
 
 이미 보강한 URL은 다시 받지 않는다. 기사 원문만 읽고 모델은 부르지 않는다.
+
+본문이 20,000자 제한에 잘린 기사도 다시 읽는다 — 연구 글은 IOC 표를 맨 끝에 붙이는데, 2026-12-15 전까지는
+잘린 본문에서 IOC를 뽑아 해시를 통째로 놓쳤다. 원문 전체에서 뽑은 결과에는 full_text를 표시하고,
+ioc_feed는 이 결과를 수집 때 뽑은 값보다 우선한다.
 """
 
 import argparse
@@ -76,12 +80,18 @@ def load_store(path=STORE):
 
 
 def candidates(events, done):
+    import rss_collector
+
     seen = set()
     for event in events:
         url = event.get("url") or ""
-        if not url or url in done or url in seen or "ioc_article" in event:
+        if not url or url in seen or (done.get(url) or {}).get("full_text"):
             continue
-        if event.get("source") in RESEARCH_SOURCES or event.get("iocs"):
+        # 본문이 제한 길이에 닿았다면 IOC 표가 잘렸을 수 있다 — 새 형식이든 예전에 보강했든 다시 읽는다.
+        capped = (event.get("body_chars") or 0) >= rss_collector.BODY_MAX_CHARS
+        if not capped and (url in done or "ioc_article" in event):
+            continue
+        if capped or event.get("source") in RESEARCH_SOURCES or event.get("iocs"):
             seen.add(url)
             yield event
 
@@ -94,11 +104,12 @@ def extract(event, feeds):
         feed["body_selector"] = EXTRA_SELECTORS[event["source"]]
     article = {"link": event["url"]}
     body = rss_collector.fetch_article_body(feed, event["url"], article)
+    text = article.get("ioc_text") or body   # 20,000자로 자르기 전 원문 전체
     return {
         "url": event["url"], "title": event.get("title") or "", "source": event.get("source") or "",
         "fetched_at": event.get("fetched_at"), "malware_family": event.get("malware_family") or "",
-        "threat_actor": event.get("threat_actor") or "", "body_chars": len(body),
-        "ioc_article": ioc_feed.article_iocs(body, event["url"]) if body else [],
+        "threat_actor": event.get("threat_actor") or "", "body_chars": len(text), "full_text": bool(text),
+        "ioc_article": ioc_feed.article_iocs(text, event["url"]) if text else [],
         "ioc_images": article.get("ioc_images") or [],
         "backfilled_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
