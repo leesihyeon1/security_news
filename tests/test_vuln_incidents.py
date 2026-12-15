@@ -227,3 +227,84 @@ def test_manual_backfill_does_not_send_slack(monkeypatch, tmp_path):
     monkeypatch.setattr(vi, "_post_slack", lambda _: pytest.fail("backfill sent Slack"))
     vi.run([nvd("CVE-2026-3004")], lookups=False)
     vi.run([nvd("CVE-2026-3004")], lookups=False, notify=True)
+
+
+def test_kev_product_excludes_unrelated_article_products_and_text_mentions():
+    cve = "CVE-2026-52910"
+    article = {"source": "news", "cves": [cve], "title": cve,
+               "affected_products": ["Apache Tomcat"], "matched_assets": ["Cisco"]}
+    inventory = [product(name=name, aliases=[name], cpe=[]) for name in ("Apache", "Cisco", "Linux")]
+    state, _ = run([article, kev(cve, "Linux Kernel")], inventory)
+    assert set(state["cases"]) == {cve + "|Linux"}
+    state, _ = run([article, kev(cve, "Linux Kernel")], inventory[:2])
+    assert not state["cases"]
+
+
+def test_kev_keeps_multiple_listed_products_and_verified_cpe():
+    cve = "CVE-2026-52911"
+    event = kev(cve, "Linux Kernel")
+    event["affected_products"].append("Apache Tomcat")
+    inventory = [product(name=name, aliases=[name], cpe=[]) for name in ("Apache", "Linux")]
+    state, _ = run([event], inventory)
+    assert set(state["cases"]) == {cve + "|Apache", cve + "|Linux"}
+    state, _ = run([event, nvd(cve)], inventory + [product()])
+    assert set(state["cases"]) == {cve + "|Fortigate"}
+
+
+@pytest.mark.parametrize("cve", sorted(vi.PRIORITY_REVIEWS))
+def test_priority_review_without_inventory_never_confirms_or_duplicates(cve):
+    event = {"source": "news", "cves": [cve], "title": cve, "affected_products": ["Fortinet"]}
+    state, view = run([event], [product()])
+    row, = view["incidents"]
+    assert row["kind"] == "needs_check" and row["grade"] == "높음"
+    assert row["gates"]["in_use"]["state"] == "estimated"
+    assert row["product"] == vi.PRIORITY_REVIEWS[cve][0]
+    again, _ = run([event, event], [product()], state)
+    assert len(again["cases"]) == 1
+    assert next(iter(again["cases"].values()))["id"] == row["id"]
+
+
+def test_priority_review_respects_negative_gate_and_confirmed_evidence():
+    cve = "CVE-2026-105519"
+    _, view = run([nvd(cve)], [product(name="IIS", exposure="isolated")])
+    assert not view["incidents"]
+    _, view = run([nvd(cve)], [product(name="IIS", exposure="internet", version="7.2.8")])
+    assert view["incidents"][0]["kind"] == "confirmed"
+
+
+def test_high_risk_direct_match_requires_review_but_not_text_or_roundup():
+    cve = "CVE-2026-77777"
+    inv = [product(name="Fortinet", cpe=[])]
+    event = nvd(cve)
+    _, view = run([event], inv)
+    assert view["incidents"][0]["kind"] == "needs_check"
+    _, view = run([dict(event, score=7.5)], inv)
+    assert not view["incidents"]
+    _, view = run([dict(event, cves=[cve, "CVE-2026-77778"])], inv)
+    assert not view["incidents"]
+    _, view = run([kev(cve)], inv)
+    assert view["incidents"][0]["kind"] == "needs_check"
+
+
+def test_priority_history_once_only_and_no_unrelated_roundup(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"cves":["CVE-2025-55182","CVE-2026-99999"]}\n'
+                    '{"cves":["CVE-2025-55182"],"title":"React2Shell"}\n'
+                    '{"cves":["CVE-2026-105519"]', encoding="utf-8")
+    state = {}
+    events = vi._include_priority_history([], state, path)
+    assert len(events) == 1 and events[0]["title"] == "React2Shell"
+    assert vi._include_priority_history([], state, path) == []
+    assert state["priority_history"] == ["CVE-2025-55182"]
+
+
+def test_epss_escalation_for_direct_network_match(monkeypatch):
+    cve = "CVE-2026-77779"
+    monkeypatch.setattr(vi, "_load_json", lambda *args: {})
+    monkeypatch.setattr(vi, "_save_json", lambda *args: None)
+    monkeypatch.setattr(vi, "fetch_epss", lambda ids: {cve: {"score": 0.5, "percentile": 0.995}})
+    monkeypatch.setattr(vi, "fetch_poc", lambda _: None)
+    _, view = vi.evaluate([nvd(cve, score=7.5)], state={}, inventory=[product(name="Fortinet", cpe=[])],
+                          now=NOW, lookups=True)
+    row, = view["incidents"]
+    assert "EPSS" in row["gates"]["in_use"]["basis"]
