@@ -77,6 +77,18 @@ MSIT_NOTICE_REFERENCES = {
     "3186315": ("2025-11-12", "AI·데이터", "인공지능기본법 시행령 제정안 입법예고"),
 }
 LAW_EXTRA_VERSIONS = {"disclosure": ("/행정규칙/정보보호공시에관한고시/(2026-58,20261027)",)}
+# 예고 제목은 법령을 약칭이나 다른 이름으로 부를 때가 많다. "인공지능기본법 시행령 제정안"과 개인정보보호위원회가
+# 다시 올린 "정보보호 및 개인정보보호 관리체계 등에 관한 고시"(인증 빠짐)는 관련 법령·고시를 찾지 못했다(2026-12-15).
+LAW_ALIASES = {
+    "인공지능기본법": "인공지능 발전과 신뢰 기반 조성 등에 관한 기본법",
+    "AI기본법": "인공지능 발전과 신뢰 기반 조성 등에 관한 기본법",
+    "정보통신망법": "정보통신망 이용촉진 및 정보보호 등에 관한 법률",
+    "위치정보법": "위치정보의 보호 및 이용 등에 관한 법률",
+    "클라우드컴퓨팅법": "클라우드컴퓨팅 발전 및 이용자 보호에 관한 법률",
+    "정보보호산업법": "정보보호산업의 진흥에 관한 법률",
+    "신용정보법": "신용정보의 이용 및 보호에 관한 법률",
+    "정보보호 및 개인정보보호 관리체계 등에 관한 고시": "정보보호 및 개인정보보호 관리체계 인증 등에 관한 고시",
+}
 DATE_TEXT = r"\d{4}\s*[-.]\s*\d{1,2}\s*[-.]\s*\d{1,2}\.?"
 LAW_VERSION = re.compile(r"\[시행\s+(" + DATE_TEXT + r")\]\s*\[([^,\]]+),\s*("
                          + DATE_TEXT + r"),\s*([^,\]]+)\]")
@@ -94,6 +106,11 @@ TOPICS = (
     ("공급망", re.compile(r"공급망|SBOM", re.I)),
 )
 NOTICE_PATTERN = re.compile(r"입법예고|행정예고|규정변경예고")
+# 법령 개정문 끝의 부서(副署) "국무위원 OO부 장관". 위원회 소관 법령은 행정안전부 장관이 서명하고 괄호에
+# 소관을 적는다: "국무위원 행정안전부 장관(개인정보 보호위원회 소관)". 마지막 부서자가 그 개정의 소관 부처다
+# (대통령·국무총리 권한대행 서명이 앞에 올 수 있다).
+COUNTERSIGNATURE = re.compile(r"국무위원\s+(?:부총리\s*겸\s*)?([가-힣]+?)\s*장관\s*(?:\(\s*([^()]+?)\s*소관\s*\))?")
+LAW_PROVIDER = "법제처 국가법령정보센터"
 # 기관 조직·정원 규정(직제)은 제목에 법령 이름이 들어가도 보안 의무와 관계가 없다.
 ORGANIZATION_RULE = re.compile(r"직제")
 URGENT_PATTERN = re.compile(r"긴급\s*(?:보안|패치|업데이트|권고)|(?:실제|활발히)\s*악용|악용\s*확인|제로데이")
@@ -130,6 +147,8 @@ def law_subjects():
 
 def law_subject(title, subjects=None):
     normalized = re.sub(r"\W", "", title or "")
+    for alias, name in LAW_ALIASES.items():
+        normalized = normalized.replace(re.sub(r"\W", "", alias), re.sub(r"\W", "", name))
     return next((source for subject, source in (subjects or law_subjects()) if subject in normalized), "")
 
 
@@ -211,6 +230,17 @@ def parse_notices(source, soup, today):
     return list(records.values())
 
 
+def law_ministry(text):
+    """개정문에서 그 개정을 맡은 부처를 읽는다. 법령 화면의 "법제처 국가법령정보센터"는 제공처일 뿐이라
+    기관 필터로 개인정보보호위원회를 고르면 개인정보 보호법이 빠졌다(2026-12-15)."""
+    signed = text.split("⊙", 1)[0]
+    matches = COUNTERSIGNATURE.findall(signed)
+    if not matches:
+        return ""
+    ministry, competent = matches[-1]
+    return re.sub(r"\s+", "", competent or ministry)
+
+
 def parse_law(source, soup, today):
     title, topic, path = LAW_SOURCES[source]
     notice = "admRul" in path or path.startswith("/행정규칙")
@@ -237,7 +267,11 @@ def parse_law(source, soup, today):
             version_path = ",".join((effective.replace("-", ""), number_match[1], published.replace("-", "")))
             url = LAW_ROOT + "/법령/" + quote(title.replace(" ", "")) + "/(" + version_path + ")"
         row_id = f"{source}:{published}:{effective}:{number_match[1]}"
-        issuer = re.split(r"고시|훈령|예규", number)[0].strip() if notice else "법제처 국가법령정보센터"
+        if notice:
+            issuer = re.split(r"고시|훈령|예규", number)[0].strip()
+        else:
+            revision_text = header.find_next_sibling("div", class_="pgroup")
+            issuer = law_ministry(revision_text.get_text(" ", strip=True)) if revision_text else ""
         records[row_id] = {
             "id": row_id, "kind": "law", "source": source, "agency": issuer, "series": source,
             "document_number": number.strip(), "document_type": "행정규칙" if notice else "법령",
@@ -245,6 +279,11 @@ def parse_law(source, soup, today):
             "change": "new" if change == "제정" else "revised", "revision": change, "url": url,
         }
     ordered = sorted(records.values(), key=lambda row: (row["effective_at"], row["published_at"]), reverse=True)
+    # 개정문이 없거나 부서를 읽지 못한 버전은 같은 법령의 가장 최근 소관 부처를 쓴다.
+    latest = next((row["agency"] for row in sorted(ordered, key=lambda row: row["published_at"], reverse=True)
+                   if row["agency"]), LAW_PROVIDER)
+    for row in ordered:
+        row["agency"] = row["agency"] or latest
     future = [row for row in ordered if row["effective_at"] > today]
     current = [row for row in ordered if row["effective_at"] <= today]
     return [dict(row, version_state="upcoming") for row in future] + [
@@ -360,24 +399,62 @@ def _msit_row(board, item_id, day, topic, title):
             "published_at": day, "effective_at": "", "deadline": "", "change": "new", "url": url}
 
 
+# 과기정통부 목록은 등록일 칸을 비워 두고 페이지 끝 스크립트로 채운다: $('#td_'+'REG_DT'+'_5').html('Nov 26, 2026').
+# 칸만 읽어서는 날짜가 없어 새 행정예고가 하나도 잡히지 않았다(ISMS-P 고시 개정안, 2026-12-15).
+MSIT_LISTED_DATE = re.compile(r"""REG_DT'\s*\+\s*'_(\d+)'\)\.html\('([^']+)'\)""")
+MSIT_NOTICE_NUMBER = re.compile(r"^[(（]\s*([^()（）]*공고\s*제\s*[\d-]+\s*호)\s*[)）]\s*")
+# 과기정통부는 전파·연구개발·산업 진흥 예고가 대부분이다. 주제어 "신고"만으로 무선설비 기술기준이 사고 대응으로
+# 들어왔다. 추적 법령을 고치거나 보안 업무를 직접 다루는 예고만 받는다.
+MSIT_SECURITY_NOTICE = re.compile(r"정보보호|정보보안|사이버|침해사고|개인정보|정보통신기반|클라우드컴퓨팅")
+MONTHS = {name: index for index, name in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), start=1)}
+
+
+def _listed_date(value):
+    english = re.fullmatch(r"([A-Z][a-z]{2})\s+(\d{1,2}),\s*(\d{4})", value.strip())
+    if english and english[1] in MONTHS:
+        try:
+            return date(int(english[3]), MONTHS[english[1]], int(english[2])).isoformat()
+        except ValueError:
+            return ""
+    return iso_date(value)
+
+
+def _msit_listed_dates(soup):
+    dates = {}
+    for script in soup.find_all("script"):
+        for index, value in MSIT_LISTED_DATE.findall(script.get_text()):
+            if day := _listed_date(value):
+                dates[index] = day
+    return dates
+
+
 def _msit_listing(soup, board, today):
     rows = []
+    listed = _msit_listed_dates(soup)
     for link in soup.select('.board_list a[href*="nttSeqNo="]'):
         title = " ".join(link.stripped_strings)
-        topic = next((name for name, pattern in TOPICS if pattern.search(title)), "")
-        if not topic and re.search(r"정보보안|정보보호|사이버안전", title):
-            topic = "보안 운영"
-        if not topic or not NOTICE_PATTERN.search(title):
+        series = law_subject(title)
+        if not NOTICE_PATTERN.search(title) or not (series or MSIT_SECURITY_NOTICE.search(title)):
             continue
+        topic = (LAW_SOURCES[series][1] if series else "") or next(
+            (name for name, pattern in TOPICS if pattern.search(title)), "보안 운영")
         item_id = parse_qs(urlsplit(link["href"]).query).get("nttSeqNo", [""])[0]
         box = link.find_parent(class_="toggle")
         details = box.find_next_sibling() if box else None
         nearby = box.get_text(" ", strip=True) if box else title
         if details and "nttSeqNo=" not in str(details):
             nearby += " " + details.get_text(" ", strip=True)
-        match = re.search(DATE_TEXT, nearby)
-        if match and item_id.isdigit() and (day := iso_date(match.group())) and day <= today:
-            rows.append(_msit_row(board, item_id, day, topic, title))
+        cell = link.select_one('[id^="td_REG_DT_"]') or (box.select_one('[id^="td_REG_DT_"]') if box else None)
+        day = listed.get(cell["id"].rsplit("_", 1)[-1], "") if cell else ""
+        if not day and (match := re.search(DATE_TEXT, nearby)):
+            day = iso_date(match.group())
+        if item_id.isdigit() and day and day <= today:
+            number = MSIT_NOTICE_NUMBER.match(title)
+            row = _msit_row(board, item_id, day, topic, title[number.end():] if number else title)
+            if number:
+                row["document_number"] = " ".join(number[1].split())
+            rows.append(row)
     return rows
 
 
@@ -386,17 +463,52 @@ def _instrument(title):
 
 
 def drop_duplicate_proposals(items):
-    """같은 예고가 부처 게시판과 국민참여입법센터에 모두 실리면 센터 쪽 하나만 남긴다(의견 기한이 함께 있다)."""
+    """같은 예고가 여러 곳에 실리면 하나만 남긴다.
+
+    국민참여입법센터에 있으면 센터 쪽을 남긴다(의견 기한이 함께 있다). 부처 게시판끼리 겹치면 먼저 올린 쪽을
+    남긴다. 과기정통부 공고를 개인정보보호위원회가 다음 날 다시 올린 ISMS-P 고시 예고가 그 예다.
+    """
     central = [row for row in items if row.get("source") in PROPOSAL_SOURCES and row.get("related_series")]
+    boards = [row for row in items if row.get("kind") == "proposal" and row.get("source") not in PROPOSAL_SOURCES
+              and row.get("related_series")]
+
+    def same(row, other):
+        return (other["related_series"] == row["related_series"]
+                and _instrument(other["title"]) == _instrument(row["title"])
+                and abs((date.fromisoformat(other["published_at"]) - date.fromisoformat(row["published_at"])).days) <= 7)
 
     def repeated(row):
-        if row.get("kind") != "proposal" or row.get("source") in PROPOSAL_SOURCES or not row.get("related_series"):
+        if not any(row is board for board in boards):
             return False
-        day = date.fromisoformat(row["published_at"])
-        return any(other["related_series"] == row["related_series"]
-                   and _instrument(other["title"]) == _instrument(row["title"])
-                   and abs((date.fromisoformat(other["published_at"]) - day).days) <= 7 for other in central)
+        return any(same(row, other) for other in central) or any(
+            other is not row and same(row, other) and (other["published_at"], other["id"]) < (row["published_at"], row["id"])
+            for other in boards)
     return [row for row in items if not repeated(row)]
+
+
+def link_followups(items, today):
+    """의견 기간이 끝난 예고에, 그 뒤 처음 공포·발령된 관련 법령·고시 버전을 잇는다.
+
+    예고와 개정의 인과는 원문에 없으므로 "예고 이후 첫 버전"이라는 사실만 남긴다. 시행령 예고를 법률
+    개정에 잇지 않도록 문서 종류(본문·시행령·시행규칙)가 같은 계열만 본다.
+    """
+    laws = {}
+    for row in items:
+        if row.get("kind") == "law" and row.get("series"):
+            laws.setdefault(row["series"], []).append(row)
+    for row in items:
+        row.pop("followed_by", None)
+        series = row.get("related_series")
+        closed = row.get("deadline") or row.get("published_at", "")
+        if row.get("kind") != "proposal" or not series or series not in laws or closed >= today:
+            continue
+        if _instrument(row["title"]) != _instrument(LAW_SOURCES[series][0]):
+            continue
+        later = sorted((law for law in laws[series] if law["published_at"] > closed),
+                       key=lambda law: (law["published_at"], law["effective_at"]))
+        if later:
+            row["followed_by"] = later[0]["id"]
+    return items
 
 
 def _load_kev():
@@ -475,6 +587,7 @@ def publish(data_dir, now=None, collect=_collect, publish_evidence=compliance_ev
                                      {source: LAW_ROOT + data[2] for source, data in LAW_SOURCES.items()}) or {}
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"[!] 컴플라이언스 근거 발행 보류: {type(error).__name__}")
+    link_followups(payload["items"], today)
     if any(row.get("source") == "krcert-alert" for row in payload["items"]):
         kev = load_kev()
         if not kev:
