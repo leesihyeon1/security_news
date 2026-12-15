@@ -221,3 +221,192 @@ def test_evidence_reads_a_full_day_of_security_notices(tmp_path, monkeypatch):
     monkeypatch.setattr(compliance_evidence, "_one", lambda row: read.append(row["id"]) or {})
     compliance_evidence.publish(tmp_path, rows, {})
     assert len(read) == 8
+
+
+def test_law_rows_name_the_ministry_that_countersigned_the_revision():
+    markup = BeautifulSoup("""
+        <div class="subtit1">[시행 2027. 3. 9.] [법률 제21910호, 2026. 9. 8., 일부개정]</div>
+        <div class="pgroup">대통령 이재명 (인) 2026년 9월 8일 국무총리 한성숙
+        국무위원 행정안전부 장관(개인정보 보호위원회 소관) 윤호중 ⊙법률 제21910호 개인정보 보호법 일부개정법률
+        국무위원 기획재정부 장관이 정한다</div>
+        <div class="subtit1">[시행 2026. 9. 11.] [법률 제21445호, 2026. 3. 10., 일부개정]</div>
+    """, "html.parser")
+    future, active = security_guidance.parse_law("privacy-act", markup, "2026-12-10")
+    assert future["agency"] == "개인정보보호위원회"
+    # 개정문이 없는 버전은 같은 법령의 최근 소관 부처를 쓴다.
+    assert active["agency"] == "개인정보보호위원회"
+    acting = ("대통령 권한대행 국무위원 부총리 겸 기획재정부 장관 최상목 (인) 국무총리 직무대행 국무위원 부총리 겸 "
+              "기획재정부 장관 최상목 국무위원 과학기술정보통신부 장관 유상임 ⊙법률 제20732호")
+    assert security_guidance.law_ministry(acting) == "과학기술정보통신부"
+    assert security_guidance.law_ministry("개정문이 없다") == ""
+
+
+MSIT_LIST = """
+<div class="board_list">
+ <div class="toggle"><a href="/bbs/view.do?sCode=user&amp;mId=109&amp;mPid=103&amp;bbsSeqNo=84&amp;nttSeqNo=3186438">
+  <p class="title">(과학기술정보통신부 공고 제2026-1118호) 정보보호 및 개인정보보호 관리체계 인증 등에 관한 고시
+  일부개정고시안 행정예고</p><div class="date" id="td_REG_DT_5"></div></a></div>
+ <div class="toggle"><a href="/bbs/view.do?sCode=user&amp;mId=109&amp;mPid=103&amp;bbsSeqNo=84&amp;nttSeqNo=3186412">
+  <p class="title">(과학기술정보통신부 공고 제2026-1006호) 신고하지 아니하고 개설할 수 있는 무선국용 무선설비의
+  기술기준 일부개정(안) 행정예고</p><div class="date" id="td_REG_DT_6"></div></a></div>
+ <div class="toggle"><a href="/bbs/view.do?sCode=user&amp;mId=109&amp;mPid=103&amp;bbsSeqNo=84&amp;nttSeqNo=3186315">
+  <p class="title">인공지능기본법 시행령 제정안 입법예고</p><div class="date" id="td_REG_DT_7"></div></a></div>
+</div>
+<script>
+ //$('#td_'+'REG_DT'+'_5').html('2026-11-26');
+ $('#td_'+'REG_DT'+'_5').html('Nov 26, 2026');
+ $('#td_'+'REG_DT'+'_6').html('Oct 13, 2026');
+ $('#td_'+'REG_DT'+'_7').html('Dec 16, 2026');
+</script>
+"""
+
+
+def test_msit_listing_reads_dates_written_by_script_and_keeps_only_security_notices():
+    board = security_guidance.NOTICE_SOURCES["msit-notice"][1]
+    rows = security_guidance._msit_listing(BeautifulSoup(MSIT_LIST, "html.parser"), board, "2026-12-15")
+    row, = rows  # 무선설비 기준은 보안 예고가 아니고, 12월 16일 글은 아직 오지 않은 날짜다.
+    assert row["id"] == "msit-notice:3186438"
+    assert row["published_at"] == "2026-11-26"
+    assert row["document_number"] == "과학기술정보통신부 공고 제2026-1118호"
+    assert row["title"].startswith("정보보호 및 개인정보보호 관리체계")
+    assert row["topic"] == "인증·ISMS-P"
+
+
+def test_short_and_reposted_law_names_find_their_series():
+    assert security_guidance.law_subject("인공지능기본법 시행령 제정안 입법예고") == "ai-decree"
+    assert security_guidance.law_subject(
+        "「정보보호 및 개인정보보호 관리체계 등에 관한 고시」 일부개정고시안 행정예고 안내") == "isms"
+    assert security_guidance.law_subject("과학기술정보통신부 정보보안 기본지침 일부개정안 행정예고") == ""
+
+
+def test_board_copies_keep_the_earliest_posting():
+    original = {"id": "msit-notice:3186438", "kind": "proposal", "source": "msit-notice", "related_series": "isms",
+                "title": "정보보호 및 개인정보보호 관리체계 인증 등에 관한 고시 일부개정고시안 행정예고",
+                "published_at": "2026-11-26"}
+    repost = {**original, "id": "pipc-notice:12676", "source": "pipc-notice", "published_at": "2026-11-27"}
+    later = {**original, "id": "pipc-notice:9", "source": "pipc-notice", "published_at": "2026-06-01"}
+    kept = security_guidance.drop_duplicate_proposals([repost, original, later])
+    assert [row["id"] for row in kept] == ["msit-notice:3186438", "pipc-notice:9"]
+
+
+def test_closed_proposal_links_the_first_later_version_of_the_same_instrument():
+    decree = {"id": "ai-decree:2026-01-20:2026-01-22:36053", "kind": "law", "series": "ai-decree",
+              "published_at": "2026-01-20", "effective_at": "2026-01-22"}
+    newer = {**decree, "id": "ai-decree:2026-07-20:2026-07-21:36506", "published_at": "2026-07-20"}
+    act = {"id": "ai-act:2026-01-01:2026-01-22:1", "kind": "law", "series": "ai-act",
+           "published_at": "2026-01-01", "effective_at": "2026-01-22"}
+    closed = {"id": "msit-notice:3186315", "kind": "proposal", "related_series": "ai-decree",
+              "title": "인공지능기본법 시행령 제정안 입법예고", "published_at": "2025-11-12", "deadline": "2025-12-22"}
+    still_open = {**closed, "id": "lawmaking:1", "published_at": "2026-12-01", "deadline": "2026-12-28"}
+    rule = {**closed, "id": "msit-notice:2", "related_series": "ai-act", "title": "인공지능기본법 시행규칙 제정안"}
+    security_guidance.link_followups([decree, newer, act, closed, still_open, rule], "2026-12-15")
+    assert closed["followed_by"] == decree["id"]
+    assert "followed_by" not in still_open
+    assert "followed_by" not in rule  # 시행규칙 예고를 법률 개정에 잇지 않는다.
+
+
+def test_comment_deadline_reads_weekday_dates_and_rejects_unrelated_dates():
+    text = "3. 의견 제출 위 개정 내용에 대하여 의견이 있는 단체 또는 개인은 2026년 12월 16일(수)까지 제출"
+    assert compliance_evidence.comment_deadline(text, "2026-11-26") == "2026-12-16"
+    assert compliance_evidence.comment_deadline("예고기간: 2026. 11. 26.(목) ~ 2026. 12. 16.(수)") == "2026-12-16"
+    effective = "의견서를 제출한 경우 2027년 6월 1일까지 시행을 유예한다"
+    assert compliance_evidence.comment_deadline(effective, "2026-11-26") == ""
+    garbled = ("의견서를 9Clickhere:set:46:Direction:wstring:4:마감일자 HelpState:wstring:0:  "
+               "마감일자2026년 9월 30일까지 제출")
+    assert compliance_evidence.clean_field_codes(garbled) == "의견서를 2026년 9월 30일까지 제출"
+    assert compliance_evidence.comment_deadline(garbled, "2026-09-09") == "2026-09-30"
+
+
+HWPX_SECTION = """<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+ xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+ <hp:p><hp:run><hp:t>의견서를 </hp:t><hp:ctrl><hp:fieldBegin type="CLICK_HERE"><hp:parameters>
+  <hp:integerParam name="Prop">9</hp:integerParam>
+  <hp:stringParam name="Command">Clickhere:set:46:Direction:wstring:4:마감일자 HelpState:wstring:0:  </hp:stringParam>
+  <hp:stringParam name="Direction">마감일자</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl>
+  <hp:t>2026년 9월 30일까지</hp:t></hp:run></hp:p>
+ <hp:p><hp:run><hp:tbl><hp:tr><hp:tc><hp:subList>
+  <hp:p><hp:run><hp:t>기관명</hp:t></hp:run></hp:p>
+  <hp:p><hp:run><hp:t>과학기술정보통신부</hp:t></hp:run></hp:p>
+ </hp:subList></hp:tc></hp:tr></hp:tbl></hp:run></hp:p>
+</hs:sec>"""
+
+
+def test_hwpx_text_skips_field_definitions_and_reads_table_cells_once(monkeypatch):
+    import io
+    from zipfile import ZipFile
+
+    data = io.BytesIO()
+    with ZipFile(data, "w") as document:
+        document.writestr("Contents/section0.xml", HWPX_SECTION)
+    monkeypatch.setattr(compliance_evidence, "read_public", lambda url, size: data.getvalue())
+    sections = compliance_evidence._hwpx_sections({"url": "https://example.go.kr/a.hwpx"})
+    text = " ".join(part["text"] for part in sections)
+    assert text == "의견서를 2026년 9월 30일까지 기관명 과학기술정보통신부"
+
+
+def test_evidence_publish_finds_deadlines_in_saved_sections_and_rereads_garbled_hwpx(tmp_path, monkeypatch):
+    import json
+
+    saved = {
+        "msit-notice:1": {"sections": [{"label": "첨부 HWPX 본문 1", "url": "u",
+                                        "text": "3. 의견제출 위 개정 내용에 대하여 의견이 있는 기관, 단체 또는 개인은 "
+                                                "2026년 4월 21일까지 의견서를 제출"}]},
+        "msit-notice:2": {"sections": [{"label": "첨부 HWPX 본문 1", "url": "u",
+                                        "text": "의견서를 9Clickhere:set:46:Direction:wstring:4:마감일자 "
+                                                "HelpState:wstring:0:  마감일자2026년 9월 30일까지"}]},
+    }
+    (tmp_path / compliance_evidence.FILENAME).write_text(json.dumps({"documents": saved}), encoding="utf-8")
+    rows = [{"id": "msit-notice:1", "kind": "proposal", "source": "msit-notice", "published_at": "2026-04-01",
+             "deadline": ""},
+            {"id": "msit-notice:2", "kind": "proposal", "source": "msit-notice", "published_at": "2026-09-09",
+             "deadline": ""}]
+    reread = []
+
+    def unavailable(row):
+        reread.append(row["id"])
+        raise requests.Timeout
+
+    monkeypatch.setattr(compliance_evidence, "_one", unavailable)
+    documents = compliance_evidence.publish(tmp_path, rows, {})
+    assert reread == ["msit-notice:2"]
+    assert [row["deadline"] for row in rows] == ["2026-04-21", "2026-09-30"]
+    assert "Clickhere" not in documents["msit-notice:2"]["sections"][0]["text"]
+
+
+def test_kisa_attachments_use_the_download_endpoint_and_skip_the_license_file():
+    markup = BeautifulSoup("""
+        <a href="#fnPostAttachDownload" onclick="javascript:fnPostAttachDownload(2060204, '25', 1, 'KO');">
+        261106_에이전틱_AI_제로트러스트_안내서.pdf (6MB)</a>
+        <a href="#fndoDocumentPreview" onclick="javascript:doDocumentPreview('2060204','25','1');">미리보기</a>
+        <a href="#fnPostAttachDownload" onclick="javascript:fnPostAttachDownload(99999999, 1, 1, 'KO');">공공누리.pdf</a>
+    """, "html.parser")
+    attachment, = compliance_evidence._attachment_links(markup, "https://www.kisa.or.kr/2060204/form?postSeq=25")
+    assert attachment["title"] == "261106_에이전틱_AI_제로트러스트_안내서.pdf"
+    assert attachment["url"] == ("https://www.kisa.or.kr/post/fileDownload?menuSeq=2060204&postSeq=25"
+                                 "&attachSeq=1&lang_type=KO")
+
+
+def test_guides_saved_without_their_pdf_are_read_again_once(tmp_path, monkeypatch):
+    import json
+
+    pdf = {"title": "안내서.pdf", "url": "https://pipc.go.kr/a.pdf"}
+    saved = {
+        "pipc:1": {"sections": [{"label": "공식 게시문", "text": "안내서를 마련했습니다", "url": "u"}], "attachments": [pdf]},
+        "pipc:2": {"sections": [{"label": "공식 게시문", "text": "글자 없는 PDF", "url": "u"}], "attachments": [pdf],
+                   "pdf_read": True},
+        "pipc:3": {"sections": [{"label": "첨부 PDF 1쪽", "text": "본문", "url": "u"}], "attachments": [pdf]},
+    }
+    (tmp_path / compliance_evidence.FILENAME).write_text(json.dumps({"documents": saved}), encoding="utf-8")
+    rows = [{"id": f"pipc:{number}", "kind": "guide", "source": "pipc", "published_at": "2026-11-05"}
+            for number in (1, 2, 3)]
+    reread = []
+
+    def read(row):
+        reread.append(row["id"])
+        return {row["id"]: {"sections": [{"label": "첨부 PDF 1쪽", "text": "안내서 본문", "url": "u"}],
+                            "attachments": [pdf], "pdf_read": True}}
+
+    monkeypatch.setattr(compliance_evidence, "_one", read)
+    documents = compliance_evidence.publish(tmp_path, rows, {})
+    assert reread == ["pipc:1"]
+    assert documents["pipc:1"]["sections"][0]["text"] == "안내서 본문"
