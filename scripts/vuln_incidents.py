@@ -3,7 +3,7 @@
 기준 네 가지를 각각 충족·미확인·불충족으로 판정한다(추정은 포함 쪽으로만 작동).
   1 사용 중인 제품  2 원격 공격 가능(AV:N만)  3 취약 버전·기능 사용  4 외부 노출
   - 어느 기준이든 불충족(확정)  → 만들지 않음(악용 확인 건은 관찰 목록)
-  - 기준 1이 추정·미확인        → 후보 목록(14일 뒤 만료)
+  - 기준 1이 추정·미확인        → 중점 점검·고위험 제품 일치 시 확인 필요, 그 외 후보(14일)
   - 기준 1 확정 + 나머지 미확인 → '확인 필요' 인시던트
   - 네 기준 모두 충족           → 확정 인시던트
 악용 사실이 있어도 기준 2·4를 건너뛰지 않는다(2026-10-21 결정).
@@ -449,6 +449,51 @@ def analysis(item, product, gates, case):
 
 
 # ── 한 회차 실행 ──────────────────────────────────────────────────────────────
+# 중요 권고는 인벤토리에 없어도 사용 여부부터 확인한다. 제품명은 사건 키로도 쓴다.
+PRIORITY_REVIEWS = {
+    "CVE-2026-105519": ("IIS", "Microsoft IIS"),
+    "CVE-2026-142748": ("IIS", "NemesIIS · ASP.NET"),
+    "CVE-2026-145705": ("IIS", "IIS2Bleed · HTTP.sys"),
+    "CVE-2025-55182": ("React", "React2Shell"),
+    "CVE-2026-111497": ("Node.js", "Node2Shell · Brotli"),
+    "CVE-2026-109618": ("PHP", "PHP2Shell"),
+    "CVE-2026-109619": ("PHP", "PHP2Shell"),
+}
+
+
+def _review_match(cve, inventory, matches):
+    name, label = PRIORITY_REVIEWS[cve]
+    product = next((p for p in inventory if p["name"].casefold() == name.casefold()), None)
+    if product is None:
+        product = dict(name=name, aliases=[name], cpe=[], version="", features=[],
+                       exposure="", core=False, description=label)
+    gate = next((g for p, g in matches if p is product), None)
+    if not gate or gate.get("text_only"):
+        gate = _gate("estimated", "중점 점검 대상 · " + label, name + " 사용 여부와 영향 범위 확인")
+    return [(product, gate)]
+
+
+def _priority_reason(item, gates, events, name):
+    if item["cve"] in PRIORITY_REVIEWS:
+        return "중점 점검 · " + PRIORITY_REVIEWS[item["cve"]][1]
+    # 여러 취약점이 섞인 기사나 본문 언급만으로 우선순위를 올리지 않는다.
+    if gates["in_use"].get("text_only") or not any(
+            len(set(e.get("cves") or [])) == 1 and any(
+                _norm(value) == _norm(name) or _alias_hit({"aliases": [name]}, value)
+                for value in list(e.get("affected_products") or []) +
+                [p.get("product") for p in e.get("affected_packages") or [] if isinstance(p, dict)])
+            for e in events):
+        return ""
+    if item["kev"] or item["vendor_exploited"]:
+        return "실제 악용 확인"
+    if gates["remote"]["state"] == "met":
+        if (item.get("cvss") or 0) >= 9:
+            return "네트워크 공격 가능 · CVSS 9 이상"
+        if (item.get("epss_percentile") or 0) >= 0.99:
+            return "네트워크 공격 가능 · EPSS 상위 1%"
+    return ""
+
+
 def evaluate(events, state=None, inventory=None, now=None, lookups=True):
     """이벤트를 판정해 상태를 갱신하고 공개용 페이로드를 돌려준다."""
     now = now or _now()
@@ -467,8 +512,17 @@ def evaluate(events, state=None, inventory=None, now=None, lookups=True):
         # 확인 건만 남긴다. 같은 CVE에서 제품이 확정되면 다른 제품의 추정 매칭은 뺀다.
         exploited = any(e.get("source") == "cisa_kev" or e.get("kev") for e in cve_events)
         matches = [(p, g) for p, g in matches if not g.get("text_only") or exploited]
+        # KEV에 영향 제품이 명시되면 다른 기사에서 추정한 제품까지 확장하지 않는다.
+        # CPE·벤더 권고로 확인된 매칭은 아래에서 그대로 우선한다.
+        kev_products = [e for e in cve_events if e.get("source") == "cisa_kev"
+                        and len(set(e.get("cves") or [])) == 1 and any(e.get("affected_products") or [])]
+        if kev_products:
+            matches = [(p, g) for p, g in matches if g["state"] == "met" or any(
+                _alias_hit(p, name) for e in kev_products for name in e["affected_products"])]
         if any(g["state"] == "met" for _, g in matches):
             matches = [(p, g) for p, g in matches if g["state"] == "met"]
+        elif cve in PRIORITY_REVIEWS:
+            matches = _review_match(cve, inventory, matches)
         if not matches:
             continue
         evaluations.append((cve, cve_events, matches))
@@ -514,6 +568,12 @@ def evaluate(events, state=None, inventory=None, now=None, lookups=True):
     for cve, item, product, gates, kind in rows:
         key = "{}|{}".format(cve, product["name"])
         case = state["cases"].get(key) or {}
+        reason = ""
+        if kind == "candidate":
+            reason = _priority_reason(item, gates, groups[cve], product["name"])
+            if reason:
+                kind = "needs_check"
+                gates["in_use"]["basis"] += " · " + reason
         if kind == "dropped" and not (item["kev"] or item["vendor_exploited"]):
             if case.get("kind") in ("confirmed", "needs_check"):
                 case.update(kind="dropped", updated_at=stamp)
@@ -528,6 +588,10 @@ def evaluate(events, state=None, inventory=None, now=None, lookups=True):
             case["id"] = "VC-{}-{:04d}".format(year, state["seq"][year])
             case["opened_at"] = stamp
         level = grade(item, product, gates)
+        if reason and level not in ("긴급", "높음"):
+            level = "높음"
+        if cve in PRIORITY_REVIEWS and PRIORITY_REVIEWS[cve][1] not in item["title"]:
+            item["title"] = (PRIORITY_REVIEWS[cve][1] + " · " + item["title"]).rstrip(" ·")
         opened = _parse_time(case.get("opened_at") or stamp) or now
         due = opened + timedelta(days=DUE_DAYS[level])
         if level == "긴급" and item["kev_due"]:
@@ -722,11 +786,39 @@ def notify_slack(state):
     return sent
 
 
+def _include_priority_history(events, state, path):
+    """정기 보고 기간 밖의 중점 CVE도 저장된 단일 CVE 근거로 한 번 보완한다."""
+    pending = set(PRIORITY_REVIEWS) - set(state.get("priority_history", []))
+    if not pending or not path.is_file():
+        return events
+    found = set()
+    extra = []
+    needles = [c.encode("ascii") for c in pending]
+    with path.open("rb") as stream:
+        for line in stream:
+            if not any(token in line for token in needles):
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            ids = event.get("cves")
+            if not isinstance(ids, list) or len(ids) != 1 or ids[0] not in pending:
+                continue
+            found.add(ids[0])
+            extra.append(event)
+    state["priority_history"] = sorted(set(state.get("priority_history", [])) | found)
+    return list(events) + extra
+
+
 def run(events, lookups=True, notify=False):
     state = _load_json(STATE_PATH, {})
     # 배포 전에 이미 열린 인시던트는 첫 실행에서 재발송하지 않는다.
     for case in (state.get("cases") or {}).values():
         case.setdefault("slack_alert", {"kind": case.get("kind") or "", "grade": case.get("grade") or ""})
+    events = _include_priority_history(events, state, STATE_PATH.parent.parent / "data" / "events.jsonl")
     state, view = evaluate(events, state=state, lookups=lookups)
     try:
         exported = export_for_elk(state, events)
