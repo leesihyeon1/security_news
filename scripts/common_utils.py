@@ -116,6 +116,12 @@ NON_NEWS_SOURCES = {
     "zdi_published", "ivanti_psirt",
 }
 
+# 한국어 매체·국내 벤더 리서치. 대시보드 국내/해외 탭과 공격 동향의 국내 보도 판정이 같이 쓴다.
+DOMESTIC_SOURCES = {
+    "kisa", "asec", "boannews", "dailysecu", "estsecurity_alyac",
+    "plainbit", "inca_isarc", "s2w", "nshc_threatrecon", "genians",
+}
+
 def load_env_file(dotenv_path=None):
     if dotenv_path is None:
         dotenv_path = PROJECT_ROOT / ".env"

@@ -69,3 +69,10 @@ def test_store_keeps_the_newest_records_up_to_the_cap(monkeypatch):
     items = client.lists[analysis_worker.INSIGHTS_LIST_KEY]
     assert len(items) == cap
     assert json.loads(items[-1])["ref"] == "new" and json.loads(items[0])["ref"] == "1"
+
+
+def test_reanalysis_keeps_a_campaign_analysis_marked_as_campaign(monkeypatch):
+    monkeypatch.setattr(analysis_worker.common_utils, "inventory_product_terms", lambda: [])
+    client = FakeRedis([json.dumps({"ref": "a", "trigger": "campaign"})])
+    analysis_worker.store_result(client, record("a", trigger="request"))
+    assert json.loads(client.lists[analysis_worker.INSIGHTS_LIST_KEY][-1])["trigger"] == "campaign"

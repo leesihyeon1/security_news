@@ -995,9 +995,13 @@ def store_result(client, record):
     pipe = client.pipeline()
     for item in existing:
         try:
-            if json.loads(item).get("ref") == record["ref"]:
+            previous = json.loads(item)
+            if previous.get("ref") == record["ref"]:
+                # 캠페인 자동 분석을 사람이 재분석해도 캠페인 분석으로 남는다.
+                if previous.get("trigger") == "campaign":
+                    record["trigger"] = "campaign"
                 pipe.lrem(INSIGHTS_LIST_KEY, 0, item)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             pass
     pipe.rpush(INSIGHTS_LIST_KEY, json.dumps(record, ensure_ascii=False))
     pipe.ltrim(INSIGHTS_LIST_KEY, -MAX_INSIGHTS_LIST_SIZE, -1)
@@ -1175,6 +1179,8 @@ def _run_once():
             worker_progress.release(client, raw)
             continue
 
+        # 인사이트 탭이 공격 동향 자동 분석과 사람이 요청한 분석을 구분해 보이도록 요청 경로를 남긴다.
+        record["trigger"] = "campaign" if job.get("auto_campaign_key") else "request"
         try:
             store_result(client, record)
             worker_progress.clear(client, job.get("ref"), "record")

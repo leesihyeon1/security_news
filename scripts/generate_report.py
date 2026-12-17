@@ -42,10 +42,7 @@ NON_NEWS_SOURCES = common_utils.NON_NEWS_SOURCES
 
 # 웹 대시보드(boannews_vercel)의 국내/해외 탭 분류 — 한국어 매체·국내 벤더 리서치만
 # "domestic", 나머지(해외 매체·글로벌 벤더·카탈로그형 소스 포함)는 전부 "overseas".
-DOMESTIC_SOURCES = {
-    "kisa", "asec", "boannews", "dailysecu", "estsecurity_alyac",
-    "plainbit", "inca_isarc", "s2w", "nshc_threatrecon", "genians",
-}
+DOMESTIC_SOURCES = common_utils.DOMESTIC_SOURCES
 
 def source_region(source):
     return "domestic" if source in DOMESTIC_SOURCES else "overseas"
