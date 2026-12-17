@@ -132,6 +132,23 @@ def _plain(value):
     return str(value or "").replace("[.]", ".").replace("hxxp", "http").replace("[:]", ":")
 
 
+def _split(value):
+    """urlsplit for indicator text, which reports defang as hxxp://1.2.3[.]4/.
+
+    Python reads "[" in a host as an IPv6 literal and raises on "[.]". One such
+    URL in a report used to abort the whole analysis (lost: two research reports
+    in the autumn and the NemesIIS report on 2026-12-17), so retry the plain form
+    and fall back to an empty result rather than raise.
+    """
+    value = str(value or "")
+    for candidate in (value, _plain(value)):
+        try:
+            return urlsplit(candidate)
+        except ValueError:
+            continue
+    return urlsplit("")
+
+
 @analysis_trace.step("IOC 문맥·역할·조회 가능 여부 판정", kind="validation", inputs=("iocs", "documents"))
 def assess_iocs(iocs, documents):
     """Classify a mention's role, not its owner's reputation. Unknown stays unknown."""
@@ -144,7 +161,7 @@ def assess_iocs(iocs, documents):
         if kind not in NETWORK_KINDS:
             result.append(item)
             continue
-        host = urlsplit(value).hostname if "://" in value else value
+        host = _split(value).hostname if "://" in value else value
         try:
             address = ipaddress.ip_address(host)
         except ValueError:
@@ -241,7 +258,7 @@ def corroborate(block):
         if item.get("evidence") == CONFLICT_EVIDENCE:
             continue
         value = str(item.get("value") or "")
-        host = urlsplit(value).hostname if "://" in value else value.split("/")[0].split(":")[0]
+        host = _split(value).hostname if "://" in value else value.split("/")[0].split(":")[0]
         host = (host or "").lower()
         if host in contacts:
             item.update(role="unknown", actionable=False, corroborated_by="sandbox_contact",
@@ -305,7 +322,7 @@ def restrict_targets(targets, assessed):
 def article_url(value):
     value = str(value or "").strip()
     for _ in range(3):
-        parsed = urlsplit(value)
+        parsed = _split(value)
         if parsed.path != "/api/click":
             break
         inner = parse_qs(parsed.query).get("url")
@@ -316,14 +333,14 @@ def article_url(value):
 
 
 def canonical_url(value):
-    parsed = urlsplit(article_url(value))
+    parsed = _split(article_url(value))
     return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(),
                        parsed.path.rstrip("/"), parsed.query, ""))
 
 
 def reference_hosts(urls):
-    return {urlsplit(article_url(url)).hostname.lower()
-            for url in urls if urlsplit(article_url(url)).hostname}
+    return {_split(article_url(url)).hostname.lower()
+            for url in urls if _split(article_url(url)).hostname}
 
 
 @analysis_trace.step("참고자료 주소를 IOC에서 제외", kind="validation", inputs=("iocs", "urls"))
