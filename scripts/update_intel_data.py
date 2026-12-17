@@ -2,6 +2,7 @@
 
 생성 파일:
     threat_actor_aliases.json  위협그룹 앨리어스 → 공식 명칭 (MISP Galaxy threat-actor)
+    threat_actor_profiles.json 위협그룹 배후 국가·별칭·표적·참고 링크 (Docs 탭 문서용)
     attack_techniques.json     MITRE ATT&CK 기법 ID 카탈로그 (LLM 환각 검증용)
     benign_iocs.json           벤인 인프라 목록 (MISP warninglists — IOC 오탐 필터)
 
@@ -72,6 +73,42 @@ def build_threat_actor_aliases():
         "source": "MISP Galaxy threat-actor",
         "groups": count,
         "aliases": aliases,
+    })
+
+
+def build_threat_actor_profiles():
+    """Docs 탭 문서의 속성 표에 쓸 그룹 정보. 영문 설명문은 싣지 않는다 — 문서 본문은 한국어다.
+
+    배후 국가·별칭·표적 분야 중 하나라도 있는 그룹만 남긴다. 참고 링크만 있는 항목까지
+    넣으면 파일이 두 배가 되지만 문서에 보탤 사실은 없다.
+    """
+    data = fetch_json("{}/threat-actor.json".format(GALAXY_BASE))
+    profiles = {}
+    for cluster in data.get("values") or []:
+        name = common_utils.clean_text(cluster.get("value"))
+        meta = cluster.get("meta") or {}
+        entry = {}
+        country = common_utils.clean_text(meta.get("country")).upper()
+        if re.fullmatch(r"[A-Z]{2}", country):
+            entry["country"] = country
+        synonyms = sorted({common_utils.clean_text(item) for item in meta.get("synonyms") or []
+                           if isinstance(item, str) and 1 < len(item.strip()) <= 60})
+        if synonyms:
+            entry["synonyms"] = synonyms[:20]
+        targets = [common_utils.clean_text(item) for item in meta.get("cfr-target-category") or []
+                   if isinstance(item, str) and item.strip()]
+        if targets:
+            entry["targets"] = targets[:8]
+        if not name or not entry:
+            continue
+        refs = [item for item in meta.get("refs") or []
+                if isinstance(item, str) and item.startswith("https://") and len(item) <= 300]
+        if refs:
+            entry["refs"] = refs[:3]
+        profiles[name] = entry
+    save("threat_actor_profiles.json", {
+        "source": "MISP Galaxy threat-actor",
+        "profiles": profiles,
     })
 
 
@@ -171,7 +208,7 @@ def build_benign_iocs():
 
 
 def main():
-    for build in (build_threat_actor_aliases, build_known_names,
+    for build in (build_threat_actor_aliases, build_threat_actor_profiles, build_known_names,
                   build_attack_techniques, build_benign_iocs):
         # 하나가 실패해도 나머지는 갱신한다 (기존 파일은 보존됨)
         try:
