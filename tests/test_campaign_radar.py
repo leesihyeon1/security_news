@@ -350,3 +350,127 @@ def test_informational_article_does_not_seed_a_campaign(tmp_path):
     entries = [event("a", category="제품행사"), event("b", category="기술동향", source="other")]
     path.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
     assert radar.detect(path, now=NOW) == []
+
+
+@pytest.mark.parametrize("text,negative", [
+    ("We do not have confirmation of in-the-wild deployment.", True),
+    ("Microsoft is not aware of any attacks exploiting this flaw.", True),
+    ("실제 공격에 사용됐는지는 확인되지 않았다.", True),
+    ("AI 침투 도구 연관 정황. 실제 공격 활용 여부는 미확인", True),
+    # 유출 데이터 악용에 관한 문장이 다음 문장의 "attack"까지 이어 읽히면 안 된다.
+    ("Customer data was stolen but no misuse is confirmed. Trend Micro has confirmed that the attack was contained.", False),
+    ("Microsoft has not confirmed how many organizations were attacked.", False),
+    # 경로·시점이 미상이라는 말은 공격이 없었다는 말이 아니다.
+    ("실제 침투 시점과 공격 경로는 확인되지 않았다.", False),
+])
+def test_negative_phrase_must_negate_real_world_use_in_one_sentence(text, negative):
+    assert bool(radar.UNCONFIRMED_RE.search(text)) is negative
+
+
+def test_one_outlet_negative_does_not_override_two_research_observations():
+    microsoft = event()
+    crowdstrike = event("cs", url="https://www.crowdstrike.com/blog/cs", source="crowdstrike")
+    outlet = event("news", url="https://news.example/n", source="news",
+                   summary="Researchers say there is no evidence of in-the-wild deployment.")
+    result = radar.assess_evidence([microsoft, crowdstrike, outlet], ["ExampleRat"])
+    assert result["activity"] == "reported"
+    assert result["auto_eligible"] is True
+    assert any(entry["basis"].startswith("수집 요약에 실전 사용 미확인") for entry in result["evidence"])
+    # 연구기관 관측이 한 곳뿐이면 여전히 근거 상충으로 보류한다.
+    assert radar.assess_evidence([microsoft, outlet], ["ExampleRat"])["activity"] == "conflicting"
+
+
+def test_cards_whose_articles_all_belong_to_a_larger_card_fold_into_it():
+    articles = {name: event(name) for name in "abcde"}
+    pick = lambda keys: {key: articles[key] for key in keys}  # noqa: E731
+    groups = radar._fold_contained([
+        {"names": ["Autohunt"], "events": pick("bc"), "first": "2026-08-01"},
+        {"names": ["NemesIIS"], "events": pick("abcd"), "first": "2026-09-28"},
+        {"names": ["ARTEX"], "events": pick("de"), "first": "2026-09-20"},
+    ])
+    assert [g["names"] for g in groups] == [["NemesIIS", "Autohunt"], ["ARTEX"]]
+    assert groups[0]["first"] == "2026-09-28"
+
+
+def korean(identifier, source, title, body, **overrides):
+    values = dict(source=source, title=title, body_chars=body,
+                  url="https://www.{}.com/news/articleView.html?idxno={}".format(source, identifier),
+                  summary="국내 병원을 노린 랜섬웨어", malware_family="NightSpire",
+                  attack_techniques=["T1486", "T1078"], iocs=[])
+    values.update(overrides)
+    return event(identifier, **values)
+
+
+def test_domestic_outlets_corroborate_a_korean_incident_with_transliterated_titles():
+    advisory = korean("1", "boannews", "경찰청-KISA, 병원 노린 랜섬웨어 '나이트스파이어' 주의보", 1070)
+    spread = korean("2", "dailysecu", "국내 병·의원 136곳 해킹 침입 확인…랜섬웨어 공격 확산", 299, attack_techniques=[])
+    claim = korean("3", "dailysecu", "해킹조직 나이트스파이어, 기업 해킹 주장", 300)
+    result = radar.assess_evidence([advisory, spread, claim], ["NightSpire"])
+    assert result["auto_eligible"] is True
+    assert result["activity_label"].startswith("국내 복수 매체")
+    rows = radar._build_rows([{"names": ["NightSpire"], "first": "2026-09-28",
+                               "events": {e["id"]: e for e in (spread, advisory, claim)}}])
+    assert rows[0]["items"][0]["title"].startswith("경찰청-KISA")
+    assert [item["auto_candidate"] for item in rows[0]["items"]] == [True, False, False]
+    # 한 매체의 보도나 유출 주장만으로는 자동 분석하지 않는다.
+    assert not radar.assess_evidence([advisory, claim], ["NightSpire"])["auto_eligible"]
+    assert not radar.assess_evidence([advisory], ["NightSpire"])["auto_eligible"]
+
+
+def test_listing_pages_and_in_other_news_do_not_count_as_reports(tmp_path):
+    path = tmp_path / "events.jsonl"
+    entries = [event(),
+               event("tag", source="bleepingcomputer", url="https://news.google.com/rss/articles/t",
+                     title="Latest ExampleRat news"),
+               event("roundup", source="securityweek", url="https://www.securityweek.com/in-other-news-x/",
+                     title="In Other News: ExampleRat, Celebrity Passports Exposed")]
+    path.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+    assert radar.detect(path, now=NOW) == []
+
+
+def test_generic_descriptions_and_product_names_are_not_campaign_names():
+    assert radar.split_entities("Python RAT, Falcon, infostealer, Cobalt Strike, LawfulRAT") == ["LawfulRAT"]
+
+
+def test_justice_and_sanction_news_is_not_an_attack_report():
+    report = event(url="https://news.example/doj", source="news",
+                   title="DOJ: ExampleRat used in at least 44 ransomware attacks")
+    assert not radar.direct_attack_report(report, ["ExampleRat"])
+
+
+def test_history_of_a_campaign_sharing_one_article_is_not_reused(client):
+    radar.QUEUE_STATE_FILE.write_text(json.dumps({"version": 2, "records": {"artex": {
+        "refs": ["a1", "a2", "a3", "shared"], "names": ["artex"], "status": "failed",
+        "attempts": 2, "requested_at": NOW.isoformat()}}}), encoding="utf-8")
+    candidate = row("n1", ["NemesIIS"])
+    for ref in ("n2", "shared"):
+        candidate["items"].append(dict(candidate["items"][0], ref=ref, research_source=False))
+    assert radar.queue_deep_analysis([candidate], now=NOW) == 1
+    assert candidate["auto_analysis"]["status"] == "queued"
+
+
+def test_manual_analysis_of_an_unrelated_side_article_is_not_campaign_completion(client):
+    candidate = row()
+    candidate["items"].append({"ref": "product-news", "url": "https://news.example/p",
+                               "title": "Browser hardens against ExampleRat lures", "body_available": True,
+                               "research_source": False, "auto_candidate": False})
+    client.set("analysis:product-news", json.dumps({"analysis": "report"}))
+    assert radar.queue_deep_analysis([candidate], now=NOW) == 1
+    assert "analysis_ref" not in candidate
+
+
+@pytest.mark.parametrize("job,trigger", [
+    ({"ref": "one", "title": "one", "auto_campaign_key": "examplerat"}, "campaign"),
+    ({"ref": "one", "title": "one"}, "request"),
+])
+def test_worker_marks_whether_an_insight_came_from_the_campaign_radar(client, monkeypatch, job, trigger):
+    import analysis_worker
+
+    stored = []
+    monkeypatch.setattr(analysis_worker, "get_client", lambda: client)
+    monkeypatch.setattr(analysis_worker, "process_summary_job", lambda c: False)
+    monkeypatch.setattr(analysis_worker, "analyze_one", lambda job: {"title": "result"})
+    monkeypatch.setattr(analysis_worker, "store_result", lambda c, record: stored.append(record))
+    client.queue.append(json.dumps(job))
+    analysis_worker._run_once()
+    assert stored[0]["trigger"] == trigger

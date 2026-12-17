@@ -19,8 +19,8 @@
 이름이 다른 두 카드를 "서로를 언급하는가"로 합치는 방법은 시도했다가 뺐다. 제목·요약에서
 상대 이름을 한 번이라도 부르는 그룹 쌍이 0개였다(실측: 병합 직전 21개 그룹). events.jsonl에
 본문이 없어 제목·요약만 볼 수 있고, 캠페인 이름은 "ted backdoor"처럼 여러 낱말이라 기사의
-"'ted' 백도어" 표기와 문자열이 안 맞는다. 같은 사건이 두 카드로 갈리는 문제는 남아 있지만
-이 신호로는 못 잡는다.
+"'ted' 백도어" 표기와 문자열이 안 맞는다. 대신 한 카드의 기사 전부가 다른 카드에 들어 있으면
+그 카드의 갈래로 합친다(_fold_contained). 기사가 일부만 겹치는 카드는 여전히 따로 남는다.
 
 두 가지 함정을 피한다:
     - 개체 필드(threat_actor/malware_family)만 믿으면 소스 수가 과소 집계된다.
@@ -54,16 +54,31 @@ ALIAS_RE = re.compile(r"\b(aka|a\.k\.a\.?|alias)\b", re.I)
 # 여러 캠페인을 한 기사에 몰아넣는 유형
 ROUNDUP_RE = re.compile(
     r"weekly recap|week in security|week in review|newsletter|round\s*\d+|"
-    r"threatsday|digest|roundup|주간\s*(요약|보안)|이번\s*주",
+    r"threatsday|digest|roundup|in other news|주간\s*(요약|보안)|이번\s*주",
     re.I,
 )
+# 기사가 아니라 태그 목록 페이지. 구글 뉴스 경유 BleepingComputer 수집에 14일간 50건이 섞였고
+# ("Latest TURNTAG news"), 캠페인 카드에 기사처럼 실렸다.
+LISTING_TITLE_RE = re.compile(r"^\s*latest\s+.{1,80}\s+news\s*$", re.I)
 # LLM이 개체 필드를 채우려고 넣는 일반명사 — 캠페인 이름이 아니다
 STOPNAMES = {
     "unknown", "n/a", "none", "various", "unattributed", "unspecified",
     "미확인", "불명", "해당 없음", "다수", "미상", "확인되지 않음",
     "chinese state-sponsored", "state-sponsored", "ransomware", "threat actor",
     "attributed", "not attributed", "unidentified", "china", "iran", "russia", "north korea",
+    # 보안 제품·AI 서비스 이름. 실측: CrowdStrike 제품 "Falcon"이 공격 이름으로 Cairn 묶음에 섞였다.
+    "falcon", "defender", "microsoft defender", "openai", "chatgpt", "claude", "gemini", "copilot",
+    # 여러 조직이 두루 쓰는 상용·공개 도구. 이름으로 묶으면 서로 무관한 사건이 한 카드가 된다.
+    "cobalt strike", "mimikatz", "metasploit", "anydesk", "screenconnect", "teamviewer",
+    "rclone", "ngrok", "cloudflared", "psexec",
 }
+# "Python RAT", "infostealer"처럼 종류만 말하는 이름. 서로 다른 사건이 이 이름으로 묶인다.
+GENERIC_NAME_RE = re.compile(
+    r"^(?:(?:python|golang|go|rust|powershell|android|windows|linux|macos|mac|ios|php|java|"
+    r"node(?:\.js)?|\.net|new|custom|unnamed|unknown)\s+)?"
+    r"(?:rat|backdoor|stealer|infostealer|info stealer|loader|web\s?shell|worm|botnet|trojan|"
+    r"ransomware|spyware|rootkit|implant|dropper|downloader|miner|cryptominer|keylogger|"
+    r"malware|exploit|payload|shellcode|beacon)s?$", re.I)
 
 # 발행처는 원문 후보를 고르는 신호일 뿐, 독립 교차 검증이나 신규성의 증명이 아니다.
 RESEARCH_HOSTS = {
@@ -73,10 +88,17 @@ RESEARCH_HOSTS = {
     "cleafy.com", "research.checkpoint.com", "sentinelone.com", "crowdstrike.com",
     "proofpoint.com", "elastic.co", "trendmicro.com", "sysdig.com",
 }
+# "실전 사용 미확인" 문구. 부정어와 대상이 같은 문장 안에서 바로 이어질 때만 본다.
+# 실측: "no misuse is confirmed. Trend Micro has confirmed that the attack…"(유출 데이터 악용이
+# 확인되지 않았다는 말)이 문장을 넘어 "attack"까지 걸려 NemesIIS 71건 묶음 전체가 보류됐고,
+# "실제 침투 시점과 공격 경로는 확인되지"(경로 미상)도 공격 미확인으로 읽혔다.
 UNCONFIRMED_RE = re.compile(
-    r"(?:no|not|without|lack of).{0,55}(?:confirm|observ|evidence).{0,65}"
-    r"(?:in.the.wild|deploy|attack)|"
-    r"(?:실제|실전).{0,35}(?:배포|사용|공격).{0,30}(?:미확인|관측되지|확인되지|확인되지\s*않)", re.I)
+    r"\b(?:no|not|without|lack of)\s+(?:[\w'-]+\s+){0,4}?"
+    r"(?:confirm\w*|observ\w*|evidence|aware|seen|signs?|indications?)\s+"
+    r"(?:(?:of|that|any)\s+)?(?:[\w'-]+\s+){0,3}?"
+    r"(?:in.the.wild|deploy\w*|attacks?|exploitation|malicious use)\b|"
+    r"(?:실제|실전)[^.!?。]{0,15}?(?:배포|사용|악용|활용|공격)\S{0,5}"
+    r"(?:\s*(?:여부|사례|정황)\S{0,2})?\s*(?:아직\s*)?(?:미확인|관측되지|확인되지)", re.I)
 OBSERVED_RE = re.compile(
     r"targeted (?:intrusions|operations)|compromised (?:service principals|networks|hosts)|"
     r"(?:observed|detected|identified).{0,90}(?:attack|intrusion|campaign)|"
@@ -86,9 +108,18 @@ DIRECT_ATTACK_RE = re.compile(
     r"\b(?:attack\w*|exploit\w*|compromis\w*|infect\w*|deploy\w*|steal\w*|"
     r"breach\w*|hijack\w*|botnet|ransomware|malware|target\w*)\b|"
     r"유포|악용|침해|공격|탈취|감염", re.I)
+# 수사·제재 소식은 공격 분석 재료가 아니다. 실측: "DOJ: Gootloader used in at least 44
+# ransomware attacks"가 공격 보도로 통과했다.
 LAW_ENFORCEMENT_RE = re.compile(
     r"\b(?:arrest\w*|detain\w*|extradit\w*|police|seiz\w*|dismantl\w*|"
-    r"charg\w*|sentenc\w*)\b|체포|검거|압수|송환|기소", re.I)
+    r"charg\w*|sentenc\w*|indict\w*|convict\w*|plead\w*|sanction\w*|doj|"
+    r"justice department|department of justice)\b|체포|검거|압수|송환|기소|제재|구속|선고", re.I)
+# 국내 매체 제목은 이름을 한글로 음차하므로("나이트스파이어") 이름 대신 공격·경보 표현을 본다.
+DOMESTIC_ALERT_RE = re.compile(r"주의보|경보|랜섬웨어|해킹|침입|감염|유포|악용|침해|공격|탈취|피해")
+# 유출 사이트 게시만 있는 "해킹 주장" 보도는 공격 확인이 아니다.
+CLAIM_RE = re.compile(r"주장")
+# RSS 요약만 저장된 국내 보도(데일리시큐는 300자에서 잘렸다)도 교차 확인 수에는 넣는다.
+MIN_DOMESTIC_BODY_CHARS = 250
 
 
 def research_source(event):
@@ -120,12 +151,46 @@ def direct_attack_report(event, names):
             and (len(event.get("attack_techniques") or []) >= 2 or bool(event.get("iocs"))))
 
 
+def domestic_attack_report(event, names):
+    """국내 매체의 이 위협 보도. 국내 피해 사건은 해외 연구기관 보고서가 없어 따로 본다.
+
+    실측: 국내 병·의원 136곳을 침입한 NightSpire는 경찰청·KISA 주의보가 나왔는데도
+    제목이 '나이트스파이어'라 이름 일치에 실패하고, 데일리시큐 본문이 300자로 잘려
+    본문 기준에도 못 미쳐 자동 분석 대상이 되지 못했다. 그래서 이름은 기사 자신의
+    개체 필드로 확인하고, 교차 확인에는 짧은 본문도 넣는다.
+    """
+    if event.get("source") not in common_utils.DOMESTIC_SOURCES or is_roundup(event):
+        return False
+    try:
+        size = int(event.get("body_chars") or 0)
+    except (ValueError, TypeError):
+        return False
+    title = event.get("title") or ""
+    keys = {name.lower() for name in names}
+    named = keys.intersection(name.lower() for field in ("threat_actor", "malware_family")
+                              for name in split_entities(event.get(field)))
+    return bool(size >= MIN_DOMESTIC_BODY_CHARS and named
+                and event.get("exploitation_status") == "active"
+                and DOMESTIC_ALERT_RE.search(title)
+                and not CLAIM_RE.search(title) and not LAW_ENFORCEMENT_RE.search(title))
+
+
 def assess_evidence(events, names):
     """저장된 근거의 수준을 표시한다. LLM의 new/active만으로 신규 공격을 확정하지 않는다."""
     primary = [e for e in events if research_source(e) and usable_body(e)]
     direct = [e for e in events if direct_attack_report(e, names)]
     secondary = [e for e in direct if not research_source(e)]
     corroborated = len({e.get("source") for e in secondary if e.get("source")}) >= 2
+    domestic = [e for e in events if domestic_attack_report(e, names) and e not in secondary]
+    # 국내 매체 두 곳 이상이 보도하고, 그중 하나는 분석할 본문과 기술 근거가 있어야 한다.
+    domestic_corroborated = (
+        not corroborated
+        and len({e.get("source") for e in domestic if e.get("source")}) >= 2
+        and any(usable_body(e) for e in domestic)
+        and any(e.get("attack_techniques") or e.get("iocs") for e in domestic))
+    if domestic_corroborated:
+        secondary = secondary + domestic
+        corroborated = True
     name_keys = {n.lower() for n in names}
     typed = [e for e in primary if e.get("malware_family") or e.get("threat_actor")]
     typed = typed or [e for e in events if usable_body(e)]
@@ -139,19 +204,25 @@ def assess_evidence(events, names):
     observed = [e for e in primary if e.get("exploitation_status") == "active"
                 and (e in direct or OBSERVED_RE.search(" ".join([e.get("title") or "", e.get("summary") or ""])))
                 and not UNCONFIRMED_RE.search(_mention_blob(e))]
-    if negative and observed:
+    # 연구기관 두 곳 이상이 공격을 관측했다면, 연구기관이 아닌 매체 한 곳의 미확인 문구로
+    # 묶음 전체를 보류하지 않는다. 미확인 문구는 근거 목록에 그대로 남긴다.
+    outweighed = bool(negative and len({e.get("source") for e in observed}) >= 2
+                      and not any(e in primary for e in negative))
+    if negative and observed and not outweighed:
         activity, activity_label = "conflicting", "실전 사용 근거 상충"
-    elif negative or (primary and all(e.get("exploitation_status") == "poc" for e in primary)):
+    elif (negative and not outweighed) or (primary and all(e.get("exploitation_status") == "poc" for e in primary)):
         activity, activity_label = "unconfirmed", "실전 사용 미확인"
     elif observed:
         activity, activity_label = "reported", "실제 공격 보고 있음"
     else:
         activity, activity_label = "unknown", "실제 공격 확인 필요"
-    evidence_events = (negative + observed) or primary or (secondary[:3] if corroborated else events[:1])
+    evidence_events = ((observed + negative) if outweighed else (negative + observed)) or primary or (
+        secondary[:3] if corroborated else events[:1])
     evidence = [{"title": e.get("title") or "", "url": e.get("url") or "",
                  "source": common_utils.source_label(e.get("source")),
                  "basis": "수집 요약에 실전 사용 미확인 문구 · 원문 재확인 필요" if e in negative else
                           "연구기관의 공격 관측 보도" if e in observed else
+                          "국내 복수 매체의 공격 보도 · 원출처 확인 필요" if domestic_corroborated and e in domestic else
                           "복수 매체의 공격 보도 · 원출처 확인 필요" if e in secondary else "유형·본문 확인 대상",
                  "excerpt": ((e.get("ai_summary") or e.get("summary") or "") if e in negative
                              else (e.get("summary") or ""))[:250]}
@@ -163,20 +234,23 @@ def assess_evidence(events, names):
         reasons.append(activity_label)
     if not any(e.get("attack_techniques") or e.get("iocs") for e in primary + secondary):
         reasons.append("조사에 사용할 기술 근거 부족")
+    outlets = "국내 복수 매체" if domestic_corroborated else "복수 매체"
     if corroborated and activity == "unknown":
-        activity_label = "복수 매체의 공격 보도 · 원출처 확인 필요"
+        activity_label = "{}의 공격 보도 · 원출처 확인 필요".format(outlets)
     return {
         "kind": kind, "kind_label": labels[kind], "activity": activity,
         "activity_label": activity_label, "primary_count": len(primary),
         "novelty_label": "신규 캠페인 여부 미확인", "evidence": evidence,
         "auto_eligible": not reasons, "auto_reason": " · ".join(reasons) or (
-            "복수 매체의 기술 보도 · 분석에서 원출처 확인" if corroborated and not observed else
+            "{}의 기술 보도 · 분석에서 원출처 확인".format(outlets) if corroborated and not observed else
             "공격 관측·기술 근거가 있는 연구기관 보고서"),
     }
 
 
 def is_roundup(event):
-    return bool(ROUNDUP_RE.search(event.get("title") or ""))
+    """여러 소식을 몰아넣은 묶음 기사와 태그 목록 페이지. 한 캠페인의 보도로 세지 않는다."""
+    title = event.get("title") or ""
+    return bool(ROUNDUP_RE.search(title) or LISTING_TITLE_RE.search(title))
 
 
 def split_entities(raw):
@@ -198,7 +272,8 @@ def split_entities(raw):
         name = common_utils.clean_text(name).strip(" .-–—'\"")
         if not name or len(name) < MIN_NAME_CHARS or len(name) > 40:
             continue
-        if name.lower() in STOPNAMES or not re.search(r"[A-Za-z가-힣]", name):
+        if (name.lower() in STOPNAMES or GENERIC_NAME_RE.search(name)
+                or not re.search(r"[A-Za-z가-힣]", name)):
             continue
         canonical = common_utils.normalize_threat_actor(name)
         if canonical not in names:
@@ -369,7 +444,28 @@ def detect(events_file=None, now=None):
             continue                                            # ③
         candidates[key] = {"name": names[key], "events": matched, "first": first_seen[key][:10]}
 
-    return _build_rows(_merge_by_story(candidates), events_file=events_file)
+    return _build_rows(_fold_contained(_merge_by_story(candidates)), events_file=events_file)
+
+
+def _fold_contained(groups):
+    """기사 묶음 전체가 다른 카드 안에 들어가는 카드는 그 카드의 한 갈래로 합친다.
+
+    _merge_by_story는 개체 필드 기준이라 이걸 못 잡는다. 실측: NemesIIS Autohunt(웜)·
+    GodPotato·Weaxor 카드의 기사는 전부 NemesIIS 카드의 기사였고, UNC6851은 PLUME CASTLE
+    보고서 2건, Worok·ShadowRelay는 EAGERBEE 보고서 2건이 전부였다. 이런 중복 카드가 8장
+    상한을 차지해 다른 캠페인이 밀려났다. 일부만 겹치는 카드(ARTEX는 NemesIIS와 9/69건)는
+    별개 사건으로 둔다. 큰 카드부터 보므로 A⊃B, A⊃C가 B와 C를 서로 잇지 않는다.
+    """
+    roots = []
+    for group in sorted(groups, key=lambda g: (-len(g["events"]), sorted(n.lower() for n in g["names"]))):
+        ids = set(group["events"])
+        host = next((root for root in roots if ids <= set(root["events"])), None)
+        if host is None:
+            roots.append(group)
+            continue
+        # 최초 확인일은 큰 카드의 것을 둔다. 갈래 이름이 예전부터 보였다고 사건이 오래된 것은 아니다.
+        host["names"].extend(name for name in group["names"] if name not in host["names"])
+    return roots
 
 
 def _merge_by_story(candidates):
@@ -462,11 +558,13 @@ def _build_rows(groups, events_file=None):
                     "ref": common_utils.event_ref(e.get("id")),
                     "research_source": research_source(e),
                     "body_available": usable_body(e),
-                    "auto_candidate": direct_attack_report(e, group["names"]) or (
+                    "auto_candidate": bool(direct_attack_report(e, group["names"]) or (
                         research_source(e) and usable_body(e) and not is_roundup(e) and
                         e.get("exploitation_status") == "active" and
                         OBSERVED_RE.search(" ".join([e.get("title") or "", e.get("summary") or ""])) and
-                        bool(e.get("attack_techniques") or e.get("iocs"))),
+                        (e.get("attack_techniques") or e.get("iocs"))) or (
+                        domestic_attack_report(e, group["names"]) and usable_body(e) and
+                        (e.get("attack_techniques") or e.get("iocs")))),
                 }
                 for e in ordered
             ],
@@ -478,8 +576,11 @@ def _build_rows(groups, events_file=None):
         row["new_names"] = new_names
         row["assessment"]["name_status"] = "외부 목록 미등재 이름 포함" if new_names else "기존에 알려진 이름의 후속 보도"
 
-    rows.sort(key=lambda r: (level_rank.get(r["level"], 2),
-                             not r["assessment"]["auto_eligible"],
+    # 근거가 있어 조사할 수 있는 카드를 먼저 싣는다. 우선순위(P1/P2)를 앞세우면 근거 없는
+    # P1 카드가 8장을 다 채워, 연구기관 보고서가 있는 P2 캠페인(EAGERBEE)과 국내 병원
+    # 랜섬웨어(NightSpire)가 화면과 자동 분석에서 모두 빠졌다.
+    rows.sort(key=lambda r: (not r["assessment"]["auto_eligible"],
+                             level_rank.get(r["level"], 2),
                              -len(r["sources"]), -len(r["items"])))
     rows = rows[:MAX_CAMPAIGNS]
     # 화면이 "최초 확인"의 기준을 밝힐 수 있게 코퍼스 시작일을 함께 싣는다.
@@ -596,6 +697,13 @@ def queue_deep_analysis(rows, now=None):
         client.delete("campaign:queue-lock")
 
 
+def _same_bundle(refs, previous_refs):
+    """같은 기사 묶음의 이력인가. 작은 쪽 기사의 절반 이상을 공유해야 같은 묶음으로 본다."""
+    previous_refs = set(previous_refs)
+    shared = len(refs & previous_refs)
+    return bool(shared) and shared * 2 >= min(len(refs), len(previous_refs))
+
+
 def _queue_rows(client, rows, now):
     now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
     state = common_utils.load_json_state(QUEUE_STATE_FILE, lambda: {})
@@ -606,18 +714,28 @@ def _queue_rows(client, rows, now):
     pending = [_json_record(raw) for raw in client.lrange(ANALYSIS_QUEUE_KEY, 0, -1)]
     pending_refs = {j.get("ref") for j in pending}
     queued = 0
+    claimed = set()
     for row in rows:
         names = {n.lower() for n in row.get("names") or []}
         refs = {i.get("ref") for i in row["items"] if i.get("ref")}
         key = campaign_key(row)
         # 이름이 추가되거나 대표 기사가 바뀌어도 같은 기사 묶음의 요청 이력을 이어 쓴다.
-        matches = [k for k, r in records.items() if refs.intersection(r.get("refs") or [])]
-        key = matches[0] if matches else key
+        # 기사를 일부 공유하는 다른 캠페인(ARTEX와 NemesIIS는 9건)의 이력을 집지 않도록 가장 많이
+        # 겹치는 이력을 쓰고, 한 회차에서 두 카드가 같은 이력을 나눠 쓰지 않는다.
+        if key not in records or key in claimed:
+            overlaps = sorted(((len(refs.intersection(r.get("refs") or [])), k)
+                               for k, r in records.items()
+                               if k not in claimed and _same_bundle(refs, r.get("refs") or [])), reverse=True)
+            key = overlaps[0][1] if overlaps else key
+        claimed.add(key)
         previous = records.get(key) or {}
         candidates = row["items"]
         states = {ref: _json_record(client.get(STATUS_PREFIX + ref)) for ref in refs}
+        # 분석 완료로 치는 것은 이 캠페인을 조사할 수 있는 기사뿐이다. 실측: 수동으로 분석한
+        # "Google Hardens Chrome Against ClickFix Attacks"(제품 소식)가 ClickFix 캠페인의 분석으로 연결됐다.
         completed = next((i for i in candidates if
-                          (cache := _json_record(client.get(ANALYSIS_CACHE_PREFIX + (i.get("ref") or ""))))
+                          i.get("body_available") and (i.get("research_source") or i.get("auto_candidate"))
+                          and (cache := _json_record(client.get(ANALYSIS_CACHE_PREFIX + (i.get("ref") or ""))))
                           and cache.get("analysis") and not cache.get("partial") and not cache.get("collection_failed")
                           and not str(cache.get("analysis")).startswith("[원문 수집 실패]")), None)
         active = next((ref for ref in refs if ref in pending_refs or
