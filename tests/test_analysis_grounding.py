@@ -95,6 +95,24 @@ def test_source_references_are_not_indicators():
     assert targets["urls"] == [SOURCE]
 
 
+def test_defanged_indicator_urls_do_not_abort_the_analysis():
+    # ASEC의 NemesIIS 보고서(2026-12-17)가 이렇게 적었다. "[.]"가 든 호스트를 Python이
+    # IPv6 표기로 읽다 예외를 던져 분석 전체가 실패했다.
+    defanged = ["http[:]//102[.]220[.]160[.]82/Nxploited[.]aspx",
+                "hxxp://160.30.50[.]123/run.ps1",
+                "http://[broken/x"]
+    targets = {"urls": defanged + [SOURCE], "domains": ["cdn.updatedebian[.]work"]}
+    assert source_evidence.filter_targets(targets, [TRACKED]) == {
+        "urls": defanged, "domains": ["cdn.updatedebian[.]work"]}
+    # 원문 주소를 무력화 표기로 적어도 원문 주소로 알아본다.
+    kept, removed = source_evidence.filter_iocs(
+        [{"type": "url", "value": SOURCE.replace("https", "hxxps").replace(".com", "[.]com")}], [TRACKED])
+    assert kept == [] and len(removed) == 1
+    assessed = source_evidence.assess_iocs(
+        [{"type": "url", "value": "http://[broken/x"}], [{"url": SOURCE, "text": "see http://[broken/x"}])
+    assert assessed[0]["role"] == "unknown"
+
+
 def test_source_seed_cannot_reintroduce_hosting_ip_or_cloaked_host():
     block = {"source_urls": [SOURCE], "seeds": [
         {"domain": "research.checkpoint.com", "ip": "3.171.214.45",
