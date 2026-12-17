@@ -30,6 +30,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import common_utils
+import docs_builder
 import event_calendar
 import live_news
 import featured_sources
@@ -389,6 +390,10 @@ def _write_and_commit(repo, payload, period, date_stamp, data_dir):
             security_guidance.publish(data_dir)
         except (OSError, ValueError, KeyError, TypeError) as error:
             print("[!] 가이드·법령 발행 보류: {}".format(type(error).__name__))
+        try:
+            docs_builder.publish(data_dir)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print("[!] Docs 문서 발행 보류: {}".format(type(error).__name__))
     try:
         intelligence_dashboard.publish(data_dir)
     except (OSError, ValueError, KeyError, TypeError) as error:

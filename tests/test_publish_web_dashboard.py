@@ -136,6 +136,7 @@ def test_publish_writes_json_and_commits(tmp_path, monkeypatch):
         '{"items":[]}', encoding="utf-8"))
     monkeypatch.setattr(pwd.event_calendar, "from_collected_events", lambda *args, **kwargs: [])
     monkeypatch.setattr(pwd.incident_archive, "publish", lambda data_dir, **kwargs: None)
+    monkeypatch.setattr(pwd.docs_builder, "publish", lambda data_dir, **kwargs: 0)
     monkeypatch.setattr(pwd.incident_archive, "discover", lambda *args, **kwargs: 0)
 
     payload = {"period": "daily", "generated_at": "2026-01-02T00:00:00Z", "title": "t"}
