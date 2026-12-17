@@ -260,6 +260,12 @@ def _now(now=None):
     return now or datetime.now(timezone.utc)
 
 
+def _ranked(counter):
+    """Counter의 most_common()과 같되 동점은 이름순으로 고정한다. 집합(set)을 거쳐 센 값은 실행마다
+    동점 순서가 달라져(PYTHONHASHSEED), 내용이 같은 문서 50여 개가 날마다 다시 커밋될 뻔했다."""
+    return sorted(counter.items(), key=lambda item: (-item[1], str(item[0])))
+
+
 def _date(event):
     return (event.get("published_at") or event.get("fetched_at") or "")[:10]
 
@@ -402,7 +408,7 @@ def mine_korean_names(events, resolver=None):
         for name in list(counter):
             if usage[name] > counter[name] * KOREAN_GENERIC_RATIO:
                 del counter[name]
-    return {key: [name for name, count in counter.most_common(3) if count >= 2] for key, counter in out.items()}
+    return {key: [name for name, count in _ranked(counter)[:3] if count >= 2] for key, counter in out.items()}
 
 
 def _name_pattern(names):
@@ -575,7 +581,7 @@ def infer_country(entity, profile, display, focal_events, curation):
             mentioned += 1
             counts.update(hits)
     if counts:
-        code, count = counts.most_common(1)[0]
+        code, count = _ranked(counts)[0]
         if count >= 2 and count * 10 >= mentioned * 6 and count * 10 >= len(focal_events) * 3:
             return code, "기사 {}건 중 {}건이 {} 연계로 설명".format(len(focal_events), count, COUNTRY_LABELS[code])
     return "", ""
@@ -616,7 +622,7 @@ def infer_type(entity, display, curation, known, focal_events):
     group_first = entity.kinds["group"] > entity.kinds["malware"]
     adjacent = _adjacent_types(entity, focal_events)
     if adjacent:
-        key, count = adjacent.most_common(1)[0]
+        key, count = _ranked(adjacent)[0]
         if count >= 2 and count * 5 >= len(focal_events):
             label = TYPE_LABELS[key]
             return key, "기사 {}건 중 {}건이 '{}'{} 설명".format(len(focal_events), count, label, _ro(label))
@@ -626,7 +632,7 @@ def infer_type(entity, display, curation, known, focal_events):
         return "ransomware", "MISP Galaxy 랜섬웨어 목록"
     counts = _vote([_blob(event) for event in focal_events], TYPE_WORDS, 1)
     if counts:
-        key, count = counts.most_common(1)[0]
+        key, count = _ranked(counts)[0]
         if count >= 2 and count * 2 >= len(focal_events):
             return key, "기사 {}건 중 {}건에 '{}' 언급".format(len(focal_events), count, TYPE_LABELS[key])
     return "other", ""
@@ -833,7 +839,7 @@ def pick_techniques(focal_events):
         counts.update({str(tid).upper().strip() for tid in event.get("attack_techniques") or []})
     minimum = 2 if len(focal_events) > 3 else 1
     rows = []
-    for tid, count in counts.most_common():
+    for tid, count in _ranked(counts):
         name = common_utils.attack_technique_name(tid)
         if count < minimum or not name:
             continue
@@ -873,7 +879,7 @@ def pick_iocs(events, iocs_by_url):
             types[key[0]] += 1
             if len(rows) < IOC_LIMIT:
                 rows.append({"type": key[0], "value": key[1], "url": event.get("url")})
-    return {"total": len(seen), "types": dict(types.most_common()), "items": rows}
+    return {"total": len(seen), "types": dict(_ranked(types)), "items": rows}
 
 
 def _aliases(entity, display, profile, resolver):
@@ -964,8 +970,9 @@ QUOTED_NAME_RE = re.compile(r"['‘\"“]([A-Za-z][A-Za-z0-9.\-]*(?:\s[A-Za-z0-9
                             + _CAMPAIGN_KIND + _CAMPAIGN_WORD)
 CAMPAIGN_PAIR_RE = re.compile(r"((?:[가-힣]+\s+){0,3}[가-힣]+(?:\s?(?:[IVX]{1,4}|\d+(?:\.\d+)?))?)\s*\(\s*"
                               r"(?:Operation\s+)?([A-Za-z][A-Za-z0-9 .\-]{1,40}?)\s*\)")
-# 해마다 이어지는 작전의 회차("Jackal IV", "세렝게티III", "Serengeti 3.0")는 한 문서로 모은다
-CAMPAIGN_ROUND_RE = re.compile(r"(?:\s+(?:[IVX]{1,4}|\d+(?:\.\d+)?)|(?<=[가-힣])\s?(?:[IVX]{1,4}|\d+(?:\.\d+)?))+$")
+# 해마다 이어지는 작전의 회차("Jackal IV", "세렝게티III", "Serengeti 3.0")는 한 문서로 모은다. 회차는 끝에 하나뿐이라
+# 반복하지 않는다 — 반복(…)+$ 꼴은 숫자가 길게 이어진 이름에서 역추적이 폭증할 수 있다(CodeQL py/redos).
+CAMPAIGN_ROUND_RE = re.compile(r"(?:\s+|(?<=[가-힣])\s?)(?:[IVX]{1,4}|\d+(?:\.\d+)?)$")
 PLAIN_WORD_RE = re.compile(r"[A-Z][a-z]+")
 # 제목에서 이름 뒤에 붙는 동사·전치사("Operation Endgame Takes Down …")
 CAMPAIGN_STOP = {
@@ -1079,7 +1086,7 @@ class Campaign:
 
     @property
     def canonical(self):
-        return self.variants.most_common(1)[0][0] if self.variants else self.key
+        return _ranked(self.variants)[0][0] if self.variants else self.key
 
     @property
     def names(self):
@@ -1140,7 +1147,7 @@ def mine_campaign_korean(events, keys):
         text = _blob(event)
         if candidates and re.search(r"[가-힣]", text):
             usage.update(name for name in candidates if name in text)
-    return {key: [name for name, count in counter.most_common(3)
+    return {key: [name for name, count in _ranked(counter)[:3]
                   if count >= CAMPAIGN_KOREAN_MIN and usage[name] <= count * CAMPAIGN_KOREAN_RATIO]
             for key, counter in pairs.items()}
 
@@ -1237,7 +1244,7 @@ def campaign_links(focal, resolver, page_of, own_key):
         for event in focal:
             counts.update({resolver.canonical(name) for name, _ in split_names(event.get(field) or "")})
         rows, seen = [], set()
-        for name, count in counts.most_common():
+        for name, count in _ranked(counts):
             page = page_of.get(name_key(name)) or page_of.get(name_key(MALWARE_SUFFIX_RE.sub("", name)))
             title = page["title"] if page else name
             if count < 2 or campaign_key(name) == own_key or name_key(title) in seen:
@@ -1387,7 +1394,7 @@ def build(events, aliases, profiles, known, curation, iocs_by_url=None, kev_ids=
         for event in focal_by_key[key]:
             shared.update(other for other in url_entities[event["url"]] if other != key)
         page["related"] = [{"id": slugs[other], "title": pages[slugs[other]]["title"], "shared": count}
-                           for other, count in shared.most_common()
+                           for other, count in _ranked(shared)
                            if count >= 2 and slugs[other] not in listed][:RELATED_LIMIT]
         profile = page["profile"]
         index[slug] = {

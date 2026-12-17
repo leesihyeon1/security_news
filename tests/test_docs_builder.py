@@ -544,3 +544,19 @@ def test_patch_actions_for_the_same_cve_appear_once():
                   "Windows 보안 업데이트 적용으로 CVE-2026-85880 패치 확인", "외부 노출 서버 목록 점검"])]
     assert [row["text"] for row in db.pick_actions(events)] == [
         "Windows 보안 업데이트(CVE-2026-85880) 즉시 적용", "CVE-2026-85880 악용 시도 탐지 룰 배포", "외부 노출 서버 목록 점검"]
+
+
+def test_ties_are_ordered_by_name_so_unchanged_pages_are_not_rewritten():
+    """집합을 거쳐 센 값은 실행마다 동점 순서가 달라져, 내용이 같은 문서가 날마다 다시 커밋될 뻔했다."""
+    assert db._ranked(Counter({"settra": 2, "inc-ransom": 2, "the-gentlemen": 5})) == [
+        ("the-gentlemen", 5), ("inc-ransom", 2), ("settra", 2)]
+
+
+def test_round_suffix_regex_stays_fast_on_long_digit_runs():
+    """회차 정규식이 (…)+$ 꼴이면 숫자가 길게 이어진 이름에서 역추적이 폭증할 수 있다(CodeQL py/redos)."""
+    import time
+    start = time.perf_counter()
+    for text in ("A " + "0" * 20000 + "x", "\t" + "00\t" * 3000 + "x", "0." + "000." * 3000 + "x"):
+        db.campaign_key(text)
+    assert time.perf_counter() - start < 1
+    assert db.campaign_key("Serengeti 3.0") == db.campaign_key("Serengeti") == "serengeti"
