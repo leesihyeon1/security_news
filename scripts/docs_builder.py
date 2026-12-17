@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Docs 탭의 공격 그룹·악성코드 문서를 수집 기사로 만든다.
+"""Docs 탭의 공격 그룹·악성코드·공격 캠페인 문서를 수집 기사로 만든다.
 
 문서의 근거는 이 저장소가 모은 기사다. MISP Galaxy는 별칭·배후 국가·표적 분야를 보탤
 뿐이다. 검증(2026-12-17)에서 MISP에 배후 국가가 있는 것은 국가 배후 그룹 위주였고,
@@ -12,7 +12,10 @@
 - 묶음 기사가 CVE를 대량으로 붙인다. ShinyHunters에 CVE 153개, Armory Castle에 241개가
   붙었는데, CVE가 다섯 개 이하인 기사만 세면 9개, 8개다.
 - 기사 분석이 스스로 막연하다고 평가한(actionability 0) 권고가 43%였다
-  ("랜섬웨어 대응 체계 점검"). actionability 2 이상인 기사의 권고만 싣는다.
+  ("랜섬웨어 대응 체계 점검"). actionability 0인 기사의 권고는 싣지 않는다.
+
+캠페인은 기사에 따로 적는 칸이 없다. 제목·요약에서 "Operation X", "X 캠페인", "'X' 작전"처럼
+이름을 붙여 부른 것만 캠페인으로 본다(아래 공격 캠페인 절).
 
 문장을 지어내지 않는다. 문서의 글은 건수·날짜·출처 같은 사실과, 기사마다 이미 만들어 둔
 한국어 요약이다. 분류(배후 국가, 악성코드 유형)에는 판단 근거를 함께 싣는다.
@@ -30,7 +33,7 @@ from pathlib import Path
 import common_utils
 import ioc_feed
 import source_evidence
-from campaign_radar import GENERIC_NAME_RE, STOPNAMES, is_roundup
+from campaign_radar import GENERIC_NAME_RE, LAW_ENFORCEMENT_RE, STOPNAMES, is_roundup
 
 SCHEMA_VERSION = 1
 WINDOW_DAYS = 180
@@ -153,6 +156,36 @@ NAME_SUFFIX_TYPES = [
     (r"webshell$", "webshell"), (r"locker$", "ransomware"), (r"miner$", "miner"), (r"wiper$", "wiper"),
 ]
 
+# 공격 캠페인 유형. 초기 침투·악용 경로로 나눈다 — 막는 수단이 경로마다 다르다. 배후 국가는 문서 안에 따로 싣는다.
+CAMPAIGN_LABELS = {
+    "social": "사회공학·피싱", "supply_chain": "공급망·오픈소스", "exploit": "취약점 악용",
+    "cloud": "클라우드·SaaS", "botnet": "봇넷·IoT", "other": "기타·미분류", "takedown": "수사·단속 작전",
+}
+CAMPAIGN_LEAVES = {key: "campaigns/" + key.replace("_", "-") for key in CAMPAIGN_LABELS}
+CAMPAIGN_TEXT = {
+    # GitHub·저장소라는 말만으로는 세지 않는다 — GitHub을 C2로 쓴 Operation ShadowCloud가 공급망으로 분류됐다.
+    "supply_chain": r"\bnpm\b|pypi|nuget|rubygems|crates\.io|packagist|오픈\s*소스|open[- ]source|"
+                    r"supply[- ]chain|공급망|패키지|\bpackages?\b|\bextensions?\b|확장\s*(?:프로그램|기능)|vs\s?code|"
+                    r"marketplace|마켓플레이스|ci/cd|github actions|\bworkflows?\b|워크플로",
+    "botnet": r"botnets?\b|봇넷|\biot\b|사물인터넷|\brouters?\b|라우터|\bcameras?\b|카메라|\bnvr\b|\bdvr\b|ddos|디도스",
+    # "Cloudflare"(가짜 CAPTCHA 화면에 쓰인 이름)는 세지 않는다 — TerminalFix가 클라우드로 분류됐다.
+    "cloud": r"\bcloud\b|클라우드(?!\s?플레어)|\baws\b|azure|\bgcp\b|saas|salesforce|servicenow|microsoft 365|"
+             r"\bm365\b|\bentra\b|\bokta\b|oauth|\bllms?\b|bedrock",
+    "social": r"clickfix|captcha|캡차|phishing|피싱|vishing|비싱|smishing|스미싱|social engineering|사회\s*공학|"
+              r"\blures?\b|미끼|위장|가짜|\bfake\b|채용|면접|interview|recruit|job offer|linkedin|붙여넣|"
+              r"malvertising|악성\s*광고",
+    "exploit": r"CVE-\d{4}-\d{4,}|exploit|익스플로잇|취약점|vulnerab|zero[- ]day|제로데이",
+}
+# 같은 비율이면 앞의 것. 침투 경로가 먼저다: 가짜 채용 제안 + 제로데이(Dream Job)는 사회공학,
+# 취약점으로 클라우드 자격 증명을 턴 React2Keys는 취약점 악용.
+CAMPAIGN_ORDER = ("supply_chain", "botnet", "social", "exploit", "cloud")
+CAMPAIGN_BASIS = {
+    "takedown": "체포·압수·기소 같은 단속 표현", "supply_chain": "패키지·저장소·확장 프로그램 같은 공급망 표현",
+    "botnet": "봇넷·IoT 기기 표현", "cloud": "클라우드·SaaS 표현",
+    "social": "피싱·위장·가짜 화면 같은 사회공학 표현", "exploit": "CVE·취약점 악용 표현",
+}
+TAKEDOWN_RE = re.compile(r"europol|interpol|takedown|crackdown|단속|공조\s*수사|국제\s*공조", re.I)
+
 TREE = [
     ("groups", "공격 그룹", [
         ("groups/state", "국가 배후", [
@@ -171,6 +204,10 @@ TREE = [
         (TYPE_LEAVES[key], TYPE_LABELS[key], [])
         for key in ("ransomware", "infostealer", "rat", "loader", "botnet", "webshell", "wiper", "miner",
                     "spyware", "banking", "rootkit", "worm", "tool", "other")
+    ]),
+    ("campaigns", "공격 캠페인", [
+        (CAMPAIGN_LEAVES[key], CAMPAIGN_LABELS[key], [])
+        for key in ("social", "supply_chain", "exploit", "cloud", "botnet", "other", "takedown")
     ]),
 ]
 
@@ -223,6 +260,12 @@ def _now(now=None):
     return now or datetime.now(timezone.utc)
 
 
+def _ranked(counter):
+    """Counter의 most_common()과 같되 동점은 이름순으로 고정한다. 집합(set)을 거쳐 센 값은 실행마다
+    동점 순서가 달라져(PYTHONHASHSEED), 내용이 같은 문서 50여 개가 날마다 다시 커밋될 뻔했다."""
+    return sorted(counter.items(), key=lambda item: (-item[1], str(item[0])))
+
+
 def _date(event):
     return (event.get("published_at") or event.get("fetched_at") or "")[:10]
 
@@ -245,6 +288,9 @@ def load_curation(path=None):
         "leaf": {name_key(k): str(v) for k, v in (data.get("leaf") or {}).items()},
         "country": {name_key(k): str(v).upper() for k, v in (data.get("country") or {}).items()},
         "pin": {name_key(name) for name in data.get("pin") or []},
+        # 캠페인 키는 "Operation"을 뺀 이름이다("Operation Endgame" → endgame).
+        "campaign_types": {campaign_key(k): str(v) for k, v in (data.get("campaign_types") or {}).items()
+                           if v in CAMPAIGN_LABELS},
     }
 
 
@@ -362,7 +408,7 @@ def mine_korean_names(events, resolver=None):
         for name in list(counter):
             if usage[name] > counter[name] * KOREAN_GENERIC_RATIO:
                 del counter[name]
-    return {key: [name for name, count in counter.most_common(3) if count >= 2] for key, counter in out.items()}
+    return {key: [name for name, count in _ranked(counter)[:3] if count >= 2] for key, counter in out.items()}
 
 
 def _name_pattern(names):
@@ -417,11 +463,11 @@ class Entity:
         return max(counts.items(), key=rank)[0] if counts else self.canonical
 
 
-def skip_article(event):
+def skip_article(event, categories=NON_SECURITY_CATEGORIES):
     """대상별 기사로 세지 않을 글: 묶음 기사, 월간·주간 동향 보고서, 제품·행사 소식."""
     title = event.get("title") or ""
     return bool(is_roundup(event) or DOCS_ROUNDUP_RE.search(title)
-                or event.get("category") in NON_SECURITY_CATEGORIES)
+                or event.get("category") in categories)
 
 
 MALWARE_SUFFIX_RE = re.compile(r"\s+(?:stealer|rat|loader|botnet|backdoor|malware|trojan)$", re.I)
@@ -535,7 +581,7 @@ def infer_country(entity, profile, display, focal_events, curation):
             mentioned += 1
             counts.update(hits)
     if counts:
-        code, count = counts.most_common(1)[0]
+        code, count = _ranked(counts)[0]
         if count >= 2 and count * 10 >= mentioned * 6 and count * 10 >= len(focal_events) * 3:
             return code, "기사 {}건 중 {}건이 {} 연계로 설명".format(len(focal_events), count, COUNTRY_LABELS[code])
     return "", ""
@@ -576,7 +622,7 @@ def infer_type(entity, display, curation, known, focal_events):
     group_first = entity.kinds["group"] > entity.kinds["malware"]
     adjacent = _adjacent_types(entity, focal_events)
     if adjacent:
-        key, count = adjacent.most_common(1)[0]
+        key, count = _ranked(adjacent)[0]
         if count >= 2 and count * 5 >= len(focal_events):
             label = TYPE_LABELS[key]
             return key, "기사 {}건 중 {}건이 '{}'{} 설명".format(len(focal_events), count, label, _ro(label))
@@ -586,7 +632,7 @@ def infer_type(entity, display, curation, known, focal_events):
         return "ransomware", "MISP Galaxy 랜섬웨어 목록"
     counts = _vote([_blob(event) for event in focal_events], TYPE_WORDS, 1)
     if counts:
-        key, count = counts.most_common(1)[0]
+        key, count = _ranked(counts)[0]
         if count >= 2 and count * 2 >= len(focal_events):
             return key, "기사 {}건 중 {}건에 '{}' 언급".format(len(focal_events), count, TYPE_LABELS[key])
     return "other", ""
@@ -658,10 +704,15 @@ def _first_sentence(text):
     return _clip(sentences[0]) if sentences else ""
 
 
+BROKEN_CHAR = "\ufffd"
+
+
 def _row_summary(event, pattern):
     """타임라인 한 줄 요약. 제목에 대상 이름이 없으면 요약에서 이름이 나오는 문장을 보인다 —
     첫 문장만 보이면 왜 이 기사가 이 문서에 있는지 알 수 없었다(문서 231개 중 60개)."""
     sentences = _sentences(event.get("ai_summary"))
+    # 2026년 8월 13~14일 AI 분석 일부는 한글이 깨진 채(U+FFFD) 저장됐다. 멀쩡한 문장을 먼저 보인다.
+    sentences = [s for s in sentences if BROKEN_CHAR not in s] or [s.replace(BROKEN_CHAR, "") for s in sentences]
     if not sentences:
         return ""
     if pattern and not pattern.search(event.get("title") or ""):
@@ -674,6 +725,23 @@ def _row_summary(event, pattern):
 
 def _jaccard(a, b):
     return len(a & b) / max(1, len(a | b))
+
+
+def _same_action(a, b):
+    """같은 권고인지. 한쪽이 다른 쪽을 거의 다 담으면 같은 권고다 — FaceStealer 문서에 "화상회의 초대 링크 수신 시
+    발신자 별도 채널로 진위 확인"과 그 긴 판(플랫폼 이름·절차 수립을 덧붙인 것)이 함께 실렸다(Jaccard 0.44)."""
+    shorter = min(len(a), len(b))
+    return _jaccard(a, b) >= 0.5 or (shorter >= 4 and len(a & b) >= 0.8 * shorter)
+
+
+ACTION_CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.I)
+ACTION_PATCH_RE = re.compile(r"패치|업데이트|업그레이드|patch|update|upgrade", re.I)
+
+
+def _patched_cves(text):
+    """패치 권고가 가리키는 CVE. 같은 CVE의 패치 권고는 표현이 달라도 한 번만 싣는다 — APT31 문서에
+    "Windows 보안 업데이트(CVE-2026-85880) 즉시 적용"과 "… CVE-2026-85880 패치 확인"이 함께 실렸다(문서 7개)."""
+    return {cve.upper() for cve in ACTION_CVE_RE.findall(text)} if ACTION_PATCH_RE.search(text) else set()
 
 
 def _timeline_item(event):
@@ -707,13 +775,13 @@ def build_timeline(story, pattern=None):
     return rows
 
 
-def lead_articles(entity, focal_events):
+def lead_articles(entity, focal_events, pattern=None):
     """대상이 기사의 주인공인 기사: 이름이 제목이나 요약 첫 문장에 나온다.
 
     요약 뒷부분에만 이름이 나오는 기사는 행사·업계 동향 기사가 많았다 — Lazarus 문서의 맨 위에
     금융보안 행사 기사가 올라왔다.
     """
-    pattern = _name_pattern(entity.names)
+    pattern = pattern or _name_pattern(entity.names)
     if not pattern:
         return []
     return [event for event in focal_events
@@ -746,15 +814,17 @@ def pick_actions(focal_events, lead_urls=frozenset(), pattern=None):
         lead = event.get("url") in lead_urls
         for text in event.get("recommended_actions") or []:
             text = common_utils.clean_text(text)
-            if text and (pattern is None or lead or pattern.search(text)):
+            if text and BROKEN_CHAR not in text and (pattern is None or lead or pattern.search(text)):
                 candidates.append((lead, score, _date(event), text, event))
     candidates.sort(key=lambda row: row[:3], reverse=True)
     picked, seen, per_article = [], [], Counter()
     for _lead, score, date, text, event in candidates:
         tokens = set(TOKEN_RE.findall(text.casefold()))
-        if per_article[event.get("url")] >= ACTIONS_PER_ARTICLE or any(_jaccard(tokens, other) >= 0.5 for other in seen):
+        cves = _patched_cves(text)
+        if per_article[event.get("url")] >= ACTIONS_PER_ARTICLE or any(
+                _same_action(tokens, other) or cves & other_cves for other, other_cves in seen):
             continue
-        seen.append(tokens)
+        seen.append((tokens, cves))
         per_article[event.get("url")] += 1
         picked.append({"text": text, "url": event.get("url"), "source": common_utils.source_label(event.get("source")),
                        "date": date})
@@ -769,7 +839,7 @@ def pick_techniques(focal_events):
         counts.update({str(tid).upper().strip() for tid in event.get("attack_techniques") or []})
     minimum = 2 if len(focal_events) > 3 else 1
     rows = []
-    for tid, count in counts.most_common():
+    for tid, count in _ranked(counts):
         name = common_utils.attack_technique_name(tid)
         if count < minimum or not name:
             continue
@@ -809,7 +879,7 @@ def pick_iocs(events, iocs_by_url):
             types[key[0]] += 1
             if len(rows) < IOC_LIMIT:
                 rows.append({"type": key[0], "value": key[1], "url": event.get("url")})
-    return {"total": len(seen), "types": dict(types.most_common()), "items": rows}
+    return {"total": len(seen), "types": dict(_ranked(types)), "items": rows}
 
 
 def _aliases(entity, display, profile, resolver):
@@ -858,6 +928,379 @@ def classify(entity, display, profile, curation, known, focal):
     }
 
 
+# ── 공격 캠페인 ──────────────────────────────────────────────────────────────
+# 기사에는 캠페인 칸이 없다(그룹·악성코드 칸뿐). 제목·요약에서 이름을 붙여 부른 것만 후보로 본다.
+# 검증(2026-12-17, 기사 11,599건)에서 막은 것:
+# - "작전 담당자", "작전 참여를"처럼 '작전' 뒤의 한국어 단어가 이름으로 잡혔다 → 이름은 라틴 문자로 뽑고,
+#   한국어 이름은 "고스트액션(GhostAction)" 같은 짝(두 번 이상)과 운영자 지정으로만 붙인다.
+# - 짝을 한 번만 보고 붙였더니 "가짜 캡차(ClickFix) 페이지"에서 '캡차'가 ClickFix의 이름이 되어 기사 435건이
+#   묶였다 → 두 번 이상 나온 짝 중 다른 기사에 흔히 쓰이지 않는 말만 쓴다.
+# - 제목은 단어마다 대문자라 뒤 단어가 이름에 붙었다("Endgame Takes Down") → 같은 기사 요약에 나오는
+#   데까지만 이름으로 본다.
+# - "Security Operations", "SEO 캠페인", "킬스위치(VPN 기능)"처럼 흔한 말 → 낱말 하나짜리 이름은
+#   "Operation X"나 따옴표로 부른 것만 받고, 기사도 그 표현으로 부른 것만 센다.
+# - WaterPlum(그룹), Yoba(악성코드), Shai-Hulud(웜)도 "캠페인"이라 불렸다 → 그룹·악성코드 칸에 더 많이
+#   적힌 이름과 이미 문서가 있는 이름은 그쪽 문서에 둔다.
+# - 단속 보도는 분류가 '기타'인 경우가 많다(Operation PowerOFF·Serengeti 기사 11건 중 10건) → 캠페인은
+#   '기타' 기사도 읽는다. 이름으로 불린 것만 세므로 정책·제품 소식은 걸리지 않는다.
+CAMPAIGN_MIN_NAMED = 2        # 캠페인·작전이라고 부른 기사 수
+CAMPAIGN_NAMED_SHARE = 0.05   # 이름이 나온 기사 중 캠페인·작전이라 부른 기사의 비율 하한(제품명 걸러내기)
+CAMPAIGN_FIELD_SHARE = 0.5    # 이 비율 이상의 기사가 그룹·악성코드 칸에 적은 이름은 그 문서의 몫이다
+CAMPAIGN_TYPE_SHARE = 0.3     # 유형 표현이 나온 기사 비율 하한
+CAMPAIGN_LINKS = 6
+CAMPAIGN_SKIP_CATEGORIES = {"제품행사"}
+# 한국어 이름 짝이 나온 횟수 하한. 캠페인은 기사가 적어 짝이 한 번뿐인 경우가 많다(캡티브크런치, 고스트액션).
+# 잘못된 짝('가짜 캡차(ClickFix)')과 흔한 말('싱크홀(SyncHole)' — DNS 싱크홀 기사가 묶였다)은 짝 없이 쓰인
+# 기사가 짝의 몇 배인지로 거른다. 음역한 캠페인 이름은 거의 늘 영문과 함께 쓰인다.
+CAMPAIGN_KOREAN_MIN = 1
+CAMPAIGN_KOREAN_RATIO = 3
+
+_NAME_TOKEN = r"[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*"
+_NAME_TAIL = r"(?:\s+(?:[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|[IVX]{1,4}|\d+(?:\.\d+)?)(?![A-Za-z0-9]))"
+# 이름과 '캠페인' 사이에 오는 종류 표현: "GhostAction 공급망 공격 캠페인", "SourTrade malvertising campaign"
+_CAMPAIGN_KIND = (r"(?:\s+(?i:supply[- ]chain|phishing|spear-phishing|malware|malvertising|espionage|"
+                  r"공급망|피싱|스미싱|악성코드|악성\s?광고|스파이|첩보|해킹|사회공학|유포))?(?:\s+(?i:attack|공격))?")
+# 뒤에 대문자 낱말이 오는 "Operation"은 다음 이름의 머리다("Hackers Use Operation Dream Job" → "Hackers Use"가 잡혔다)
+_CAMPAIGN_WORD = r"\s*((?i:campaigns?)\b|(?i:operations?)\b(?!\s+[A-Z])|캠페인|작전)"
+OPERATION_RE = re.compile(r"\bOperation\s+(" + _NAME_TOKEN + _NAME_TAIL + r"{0,3})")
+# 따옴표 바로 뒤에서도 시작한다 — 막았더니 "'Spring Ring' 캠페인"에서 "Ring"만 잡혔다
+NAMED_RE = re.compile(r"(?<![A-Za-z0-9\-])(" + _NAME_TOKEN + _NAME_TAIL + r"{0,3})[)'’\"”]{0,2}"
+                      + _CAMPAIGN_KIND + _CAMPAIGN_WORD)
+QUOTED_NAME_RE = re.compile(r"['‘\"“]([A-Za-z][A-Za-z0-9.\-]*(?:\s[A-Za-z0-9.\-]+){0,3})['’\"”]"
+                            + _CAMPAIGN_KIND + _CAMPAIGN_WORD)
+CAMPAIGN_PAIR_RE = re.compile(r"((?:[가-힣]+\s+){0,3}[가-힣]+(?:\s?(?:[IVX]{1,4}|\d+(?:\.\d+)?))?)\s*\(\s*"
+                              r"(?:Operation\s+)?([A-Za-z][A-Za-z0-9 .\-]{1,40}?)\s*\)")
+# 해마다 이어지는 작전의 회차("Jackal IV", "세렝게티III", "Serengeti 3.0")는 한 문서로 모은다. 회차는 끝에 하나뿐이라
+# 반복하지 않는다 — 반복(…)+$ 꼴은 숫자가 길게 이어진 이름에서 역추적이 폭증할 수 있다(CodeQL py/redos).
+CAMPAIGN_ROUND_RE = re.compile(r"(?:\s+|(?<=[가-힣])\s?)(?:[IVX]{1,4}|\d+(?:\.\d+)?)$")
+PLAIN_WORD_RE = re.compile(r"[A-Z][a-z]+")
+# 제목에서 이름 뒤에 붙는 동사·전치사("Operation Endgame Takes Down …")
+CAMPAIGN_STOP = {
+    "takes", "take", "arrests", "arrested", "identifies", "nets", "deploys", "targets", "targeting", "disrupts",
+    "disrupted", "hits", "hit", "seizes", "seized", "dismantles", "dismantled", "leads", "shuts", "nabs", "busts",
+    "uncovers", "uncovered", "reveals", "exposes", "exposed", "strikes", "use", "uses", "using", "used", "spreads",
+    "spreading", "abuses", "abusing", "delivers", "delivering", "returns", "expands", "evolves", "continues",
+    "linked", "tied", "hijacks", "steals", "stealing", "leverages", "exploits", "exploiting", "drops", "pushes",
+    "lures", "infects", "compromises", "compromised", "plunders", "probes", "tops", "turns", "goes", "sweeps",
+    "and", "or", "of", "in", "on", "for", "against", "with", "by", "to", "from", "as", "at", "via", "after",
+    "amid", "behind", "is", "was", "are", "were", "campaign", "campaigns", "operation", "operations",
+}
+# 이름 앞뒤의 수식어·종류·플랫폼·약어. 이것만 남거나 이것을 떼고 흔한 낱말 하나가 남으면 이름이 아니다
+# ("Fake Interview campaign" → "Interview", "GitHub Actions 캠페인" → "Actions").
+CAMPAIGN_GENERIC = {
+    "new", "the", "a", "an", "this", "that", "its", "their", "massive", "ongoing", "latest", "recent", "widespread",
+    "sophisticated", "targeted", "coordinated", "global", "international", "joint", "major", "stealthy", "active",
+    "large-scale", "multi-stage", "long-running", "years-long", "persistent", "malicious", "fake", "evolving",
+    "phishing", "smishing", "vishing", "spear-phishing", "scam", "fraud", "spam", "malware", "ransomware", "botnet",
+    "ddos", "espionage", "cyber", "cyberespionage", "hacking", "attack", "attacks", "exploitation", "exploit",
+    "supply", "chain", "supply-chain", "data", "theft", "credential", "extortion", "influence", "disinformation",
+    "malvertising", "social", "engineering", "apt", "bec", "threat", "security", "chinese", "russian", "iranian",
+    "korean", "north", "state", "state-sponsored", "nation-state", "ai", "crypto", "android", "windows", "linux",
+    "macos", "ios", "npm", "pypi", "github", "gitlab", "microsoft", "google", "apple", "meta", "amazon", "aws",
+    "azure", "teams", "office", "outlook", "chrome", "telegram", "whatsapp", "linkedin", "youtube", "facebook",
+    "instagram", "tiktok", "discord", "slack", "zoom", "steam", "europol", "interpol", "fbi", "doj", "cisa",
+    "police", "law", "enforcement", "us", "uk", "eu", "hackers", "attackers", "actors", "gang", "group", "crew",
+    "seo", "rmm", "mfa", "vpn", "sms", "qr", "otp", "oauth", "saas", "iot", "ot", "ics", "rdp", "ssh", "dns", "api",
+    "url", "pdf", "cve", "kev", "llm", "rce", "xss", "edr", "soc", "ceo", "hr", "it", "pc", "usb", "wi-fi",
+}
+GENERIC_HYPHEN_RE = re.compile(r"^[a-z]+-(?:powered|driven|linked|nexus|backed|based|aligned|sponsored|themed|style)$")
+CAMPAIGN_KOREAN_STOP = {"공격", "캠페인", "작전", "기법", "수법", "방식", "가짜", "위장", "피싱", "악성", "사기",
+                        "화면", "명령", "기반", "이용", "통한", "대상", "일환", "이번", "해당", "명명", "공급망",
+                        "페이지", "캡차", "탈취", "재판매", "유포", "해킹"}
+CAMPAIGN_CONTEXT_BEFORE = r"(?:operation|오퍼레이션|작전)\s*['‘\"“(]?\s*"
+CAMPAIGN_CONTEXT_AFTER = r"\s*[)'’\"”]?\s*(?:operations?|campaigns?|작전|캠페인)"
+_ROUND = r"(?:\s?(?:[IVX]{1,4}|\d+(?:\.\d+)?))?"
+# 한국어 이름을 캠페인·작전이라 부른 표현: "오퍼레이션 드림 잡", "'세렝게티 III' 작전", "고스트액션 캠페인"
+KOREAN_NAMED = (r"(?:오퍼레이션|작전)\s*['‘\"“]?\s*@NAME@|['‘\"“]@NAME@" + _ROUND + r"['’\"”]\s*(?:작전|캠페인)|"
+                r"(?<![가-힣])@NAME@" + _ROUND + r"\s*(?:작전|캠페인)")
+
+
+def campaign_key(name):
+    """캠페인의 문서 키. "Operation Endgame"·"Endgame 작전"을, "Jackal IV"·"Jackal"을 한 키로 모은다."""
+    name = re.sub(r"^(?:operation|오퍼레이션|작전)\s+", "", (name or "").strip(), flags=re.I)
+    return name_key(CAMPAIGN_ROUND_RE.sub("", name).strip() or name)
+
+
+def _generic_token(token):
+    low = token.casefold()
+    return low in CAMPAIGN_GENERIC or bool(GENERIC_HYPHEN_RE.match(low))
+
+
+def _trim_campaign(raw, operation=False, quoted=False, context=None):
+    """정규식이 잡은 덩어리 → 캠페인 이름(못 쓰면 ""). context는 제목일 때 같은 기사 요약(소문자)."""
+    tokens = raw.split()
+    if tokens and tokens[0].casefold() == "operation":
+        tokens, operation = tokens[1:], True
+    stripped = False
+    while tokens and (_generic_token(tokens[0]) or tokens[0].casefold() in CAMPAIGN_STOP):
+        tokens.pop(0)
+        stripped = True
+    for index in range(1, len(tokens)):
+        if tokens[index].casefold() in CAMPAIGN_STOP or _generic_token(tokens[index]):
+            tokens = tokens[:index]
+            break
+    if context is not None and tokens and tokens[0].casefold() in context:
+        while len(tokens) > 1 and " ".join(tokens).casefold() not in context:
+            tokens.pop()
+    name = " ".join(tokens).strip(" .-")
+    if (len(name) < 3 or not re.search(r"[A-Za-z]{2}", name) or _generic_token(name)
+            or re.fullmatch(r"[IVX]+|\d+(?:\.\d+)?", name)):
+        return ""
+    if PLAIN_WORD_RE.fullmatch(CAMPAIGN_ROUND_RE.sub("", name)) and (stripped or not (operation or quoted)):
+        return ""
+    if (re.fullmatch(r"CVE-\d{4}-\d+", name, re.I) or GENERIC_NAME_RE.search(name)
+            or DESCRIPTIVE_RE.search(name) or name.casefold() in EXCLUDED or name_key(name) in EXCLUDED):
+        return ""
+    return name
+
+
+def campaign_mentions(event):
+    """기사 한 건에서 캠페인·작전이라고 부른 이름 → (작전이라 불렀는지, "Operation X" 꼴로 불렀는지)."""
+    summary = event.get("ai_summary") or ""
+    found = {}
+    for text, context in ((summary, None), (event.get("title") or "", summary.casefold() or None)):
+        for regex, quoted in ((OPERATION_RE, False), (QUOTED_NAME_RE, True), (NAMED_RE, False)):
+            for match in regex.finditer(text):
+                raw = match.group(1)
+                word = match.group(2) if regex.groups >= 2 else "operation"
+                operation = word.casefold().startswith(("operation", "작전")) or raw.startswith("Operation ")
+                # 한국어 요약에서 라틴 문자 낱말 바로 뒤의 '작전·캠페인'("Endgame 작전")은 이름을 붙여 부른 것이다.
+                # 영어 제목의 "Security Operations"와 다르다.
+                korean = context is None and bool(re.match(r"[가-힣]", word))
+                name = _trim_campaign(raw, regex is OPERATION_RE, quoted or korean, context)
+                if name:
+                    prefixed = regex is OPERATION_RE or raw.startswith("Operation ")
+                    was = found.get(name, (False, False))
+                    found[name] = (was[0] or operation, was[1] or prefixed)
+    return found
+
+
+class Campaign:
+    def __init__(self, key):
+        self.key = key
+        self.variants = Counter()   # 라틴 문자 표기("Operation"은 뺀다)
+        self.named = set()          # 캠페인·작전이라고 부른 기사
+        self.operation = set()      # 그중 작전("Operation X", "X 작전")으로 부른 기사
+        self.prefixed = set()       # 그중 "Operation X", "오퍼레이션 X" 꼴로 부른 기사(공식 이름의 꼴)
+        self.korean = []
+
+    @property
+    def canonical(self):
+        return _ranked(self.variants)[0][0] if self.variants else self.key
+
+    @property
+    def names(self):
+        return list(self.variants) + self.korean
+
+    @property
+    def plain(self):
+        """낱말 하나짜리 흔한 이름(Endgame, Jackal IV). 기사도 "Operation Endgame", "엔드게임 작전"처럼
+        부른 것만 센다 — 그냥 세면 CrowdStrike의 핵티비스트 이름("… Jackal")까지 걸린다."""
+        return all(PLAIN_WORD_RE.fullmatch(CAMPAIGN_ROUND_RE.sub("", name)) for name in self.variants)
+
+    def pattern(self):
+        if not self.plain:
+            return _name_pattern(self.names)
+        alternatives = []
+        for name in sorted(set(self.names), key=len, reverse=True):
+            core = re.escape(name)
+            # 한국어 이름 뒤에는 회차가 붙어 쓰인다("작전 세렝게티III")
+            end = "" if re.search(r"[가-힣]", name) else r"(?![A-Za-z0-9])"
+            alternatives.append(CAMPAIGN_CONTEXT_BEFORE + core + end)
+            alternatives.append(r"(?<![A-Za-z0-9가-힣])" + core + _ROUND + CAMPAIGN_CONTEXT_AFTER)
+        return re.compile("|".join(alternatives), re.I)
+
+    def called_operation(self):
+        return len(self.operation) * 2 >= len(self.named)
+
+    def display(self, curation, kind=""):
+        """문서 제목. 단속 작전은 "Operation X"(Europol·Interpol의 명명 관례), 공격 캠페인은 기사 다수가
+        작전이라 부르고 "Operation X" 꼴이 실제로 쓰였을 때만 붙인다("'Spring Ring' 작전" 한 건으로 붙이지 않는다)."""
+        override = curated(curation["display"], self)
+        if override:
+            return override
+        # 많이 쓴 표기 → 대문자가 섞인 표기 → 회차까지 적은 표기("Jackal IV") 순서로 고른다
+        name = max(self.variants.items(), key=lambda item: (item[1], item[0] != item[0].lower(), len(item[0])))[0]
+        if kind == "takedown" or (self.called_operation() and self.prefixed):
+            return "Operation " + name
+        return name
+
+
+def mine_campaign_korean(events, keys):
+    """"고스트액션(GhostAction)", "작전 재칼 IV(Operation Jackal IV)" 같은 짝에서 캠페인의 한국어 이름을 모은다."""
+    pairs = defaultdict(Counter)
+    for event in events:
+        for korean, english in CAMPAIGN_PAIR_RE.findall(_blob(event)):
+            key = campaign_key(english)
+            if key not in keys:
+                continue
+            tokens = korean.split()
+            while tokens and tokens[0] in ("오퍼레이션", "작전"):
+                tokens.pop(0)
+            # 영문 낱말 수만큼 앞의 한국어 낱말을 쓴다. 하이픈도 낱말 경계다("샤이 훌루드(Shai-Hulud)").
+            tokens = tokens[-len(re.split(r"[\s\-]+", english.strip())):]
+            if tokens and not any(token in KOREAN_STOPWORDS or token in CAMPAIGN_KOREAN_STOP for token in tokens):
+                pairs[key][" ".join(tokens)] += 1
+    candidates = {name for counter in pairs.values() for name, count in counter.items() if count >= CAMPAIGN_KOREAN_MIN}
+    usage = Counter()
+    for event in events:
+        text = _blob(event)
+        if candidates and re.search(r"[가-힣]", text):
+            usage.update(name for name in candidates if name in text)
+    return {key: [name for name, count in _ranked(counter)[:3]
+                  if count >= CAMPAIGN_KOREAN_MIN and usage[name] <= count * CAMPAIGN_KOREAN_RATIO]
+            for key, counter in pairs.items()}
+
+
+def discover_campaigns(articles, curation, taken):
+    """캠페인 후보. taken은 이미 그룹·악성코드 문서가 있는 이름의 키."""
+    found = {}
+    for event in articles:
+        for name, (operation, prefixed) in campaign_mentions(event).items():
+            key = campaign_key(name)
+            if not key or key in taken or key in curation["exclude"]:
+                continue
+            campaign = found.setdefault(key, Campaign(key))
+            campaign.variants[re.sub(r"^operation\s+", "", name, flags=re.I)] += 1
+            campaign.named.add(event["url"])
+            if operation:
+                campaign.operation.add(event["url"])
+            if prefixed:
+                campaign.prefixed.add(event["url"])
+    korean = mine_campaign_korean(articles, set(found))
+    for key, campaign in found.items():
+        names = (curation["korean"].get(key) or []) + (korean.get(key) or [])
+        # 회차만 다른 표기("재칼"·"재칼 IV")는 하나만 둔다. 아래 표현과 문서 패턴이 회차를 함께 받는다.
+        bases = {}
+        for name in names:
+            bases.setdefault(CAMPAIGN_ROUND_RE.sub("", name).strip() or name, name)
+        campaign.korean = list(bases.values())
+        if not campaign.korean:
+            continue
+        # 한국어로만 쓴 기사("'세렝게티 III' 작전", "오퍼레이션 드림 잡")도 캠페인·작전이라 부른 기사로 센다
+        named = re.compile("|".join(KOREAN_NAMED.replace("@NAME@", re.escape(name)) for name in campaign.korean))
+        for event in articles:
+            match = named.search(_blob(event))
+            if match:
+                said = match.group(0)
+                campaign.named.add(event["url"])
+                if "작전" in said or "오퍼레이션" in said:
+                    campaign.operation.add(event["url"])
+                if said.startswith(("작전", "오퍼레이션")):
+                    campaign.prefixed.add(event["url"])
+    return {key: campaign for key, campaign in found.items() if len(campaign.named) >= CAMPAIGN_MIN_NAMED}
+
+
+def _field_keys(event, resolver):
+    keys = set()
+    for field in ("threat_actor", "malware_family"):
+        for name, _ in split_names(event.get(field) or ""):
+            keys.update({campaign_key(name), campaign_key(resolver.canonical(name))})
+    return keys
+
+
+def campaign_eligible(campaign, focal, resolver, pinned=False):
+    """문서를 만들 캠페인. 그룹·악성코드 칸에 이름이 더 많이 적힌 것(WaterPlum, Yoba)은 그쪽 문서의 몫이다."""
+    if pinned:
+        return len(focal) >= 1
+    if len(focal) < MIN_ARTICLES or len({event.get("source") for event in focal}) < MIN_SOURCES:
+        return False
+    if len(campaign.named) < CAMPAIGN_NAMED_SHARE * len(focal):
+        return False
+    in_fields = sum(1 for event in focal if campaign.key in _field_keys(event, resolver))
+    return in_fields < CAMPAIGN_FIELD_SHARE * len(focal)
+
+
+def classify_campaign(campaign, focal, lead, curation):
+    """캠페인 유형과 근거. 캠페인이 주인공인 기사(lead)의 표현으로 정한다."""
+    chosen = curation["campaign_types"].get(campaign.key)
+    if chosen:
+        return chosen, "운영자 지정"
+    texts = [_blob(event) for event in (lead if len(lead) >= 2 else focal)]
+    total = len(texts)
+    # 문서의 기사 수(지나가며 이름이 나온 기사 포함)와 다른 수라서, 무엇을 셌는지 밝힌다
+    scope = "주로 다룬 기사" if len(lead) >= 2 else "기사"
+
+    def basis(key, count):
+        return "{} {}건 중 {}건에 {}".format(scope, total, count, CAMPAIGN_BASIS[key])
+
+    # 단속 표현에 더해 기사 다수가 '작전'이라 불러야 한다. FBI가 인프라를 압수한 북한 캠페인 FaceStealer는
+    # 기사가 '캠페인'이라 불렀는데 단속 작전으로 분류됐다.
+    takedown = sum(1 for text in texts if LAW_ENFORCEMENT_RE.search(text) or TAKEDOWN_RE.search(text))
+    if takedown >= 2 and takedown * 2 >= total and campaign.called_operation():
+        return "takedown", basis("takedown", takedown)
+    counts = {key: sum(1 for text in texts if re.search(words, text, re.I)) for key, words in CAMPAIGN_TEXT.items()}
+    best = max(CAMPAIGN_ORDER, key=lambda key: counts[key])
+    if counts[best] >= 2 and counts[best] >= total * CAMPAIGN_TYPE_SHARE:
+        return best, basis(best, counts[best])
+    return "other", ""
+
+
+def campaign_links(focal, resolver, page_of, own_key):
+    """캠페인 기사의 그룹·악성코드 칸에 두 번 이상 적힌 이름. 문서가 있으면 문서로 잇는다."""
+    out = {}
+    for field in ("threat_actor", "malware_family"):
+        counts = Counter()
+        for event in focal:
+            counts.update({resolver.canonical(name) for name, _ in split_names(event.get(field) or "")})
+        rows, seen = [], set()
+        for name, count in _ranked(counts):
+            page = page_of.get(name_key(name)) or page_of.get(name_key(MALWARE_SUFFIX_RE.sub("", name)))
+            title = page["title"] if page else name
+            if count < 2 or campaign_key(name) == own_key or name_key(title) in seen:
+                continue
+            seen.add(name_key(title))
+            rows.append({"title": title, "id": page["id"] if page else "", "articles": count})
+            if len(rows) >= CAMPAIGN_LINKS:
+                break
+        out[field] = rows
+    return out["threat_actor"], out["malware_family"]
+
+
+def _campaign_aliases(campaign, display):
+    seen, out = {name_key(display)}, []
+    names = list(campaign.variants) + ["Operation " + name for name in campaign.variants if campaign.prefixed]
+    for name in names:
+        if name_key(name) not in seen:
+            seen.add(name_key(name))
+            out.append(name)
+    return out[:ALIAS_LIMIT]
+
+
+def summarize_campaign(page):
+    """속성에서 바로 나오는 사실만 문장으로 옮긴다."""
+    profile, facts = page["profile"], page["facts"]
+    kind = profile["campaign"]["id"]
+    if kind == "takedown":
+        parts = ["사이버범죄 조직·인프라를 겨냥한 수사·단속 작전입니다."]
+    elif kind == "other":
+        parts = ["유형을 정하지 못한 공격 캠페인입니다."]
+    else:
+        parts = ["{} 유형으로 분류한 공격 캠페인입니다.".format(profile["campaign"]["label"])]
+    if profile.get("country"):
+        parts.append("기사에서 {} 연계로 설명됩니다.".format(profile["country"]["label"]))
+    parts.append("최근 {}일 동안 기사 {}건(출처 {}곳)의 제목·요약에 나왔고, 최근 {}일에는 {}건입니다.".format(
+        WINDOW_DAYS, facts["total"], facts["sources"], RECENT_DAYS, facts["recent"]))
+    names = [row["title"] for row in profile["actors"][:3]]
+    if names:
+        parts.append("{} 그룹: {}.".format("단속 대상으로 함께 나온" if kind == "takedown" else "함께 언급된",
+                                          ", ".join(names)))
+    if facts["domestic"]:
+        parts.append("국내 매체 기사는 {}건입니다.".format(facts["domestic"]))
+    return " ".join(parts)
+
+
+def _facts(focal, recent_cut):
+    return {
+        "total": len(focal),
+        "recent": sum(1 for event in focal if _date(event) >= recent_cut),
+        "domestic": sum(1 for event in focal if event.get("source") in common_utils.DOMESTIC_SOURCES),
+        "sources": len({event.get("source") for event in focal}),
+        "first": _date(focal[-1]),
+        "last": _date(focal[0]),
+    }
+
+
 def build(events, aliases, profiles, known, curation, iocs_by_url=None, kev_ids=None, now=None):
     now = _now(now)
     iocs_by_url = iocs_by_url or {}
@@ -901,7 +1344,6 @@ def build(events, aliases, profiles, known, curation, iocs_by_url=None, kev_ids=
         profile = (profiles or {}).get(entity.canonical) or {}
         placed = classify(entity, display, profile, curation, known, focal)
         pattern = _name_pattern(entity.names)
-        sources = {event.get("source") for event in focal}
         kinds = [kind for kind in ("group", "malware") if entity.kinds[kind]]
         if (placed["type"] or {}).get("id") == "ransomware" and "malware" not in kinds:
             kinds.append("malware")
@@ -916,14 +1358,7 @@ def build(events, aliases, profiles, known, curation, iocs_by_url=None, kev_ids=
             "korean": entity.korean[0] if entity.korean else "",
             "kinds": kinds,
             "paths": placed["paths"],
-            "facts": {
-                "total": len(focal),
-                "recent": sum(1 for event in focal if _date(event) >= recent_cut),
-                "domestic": sum(1 for event in focal if event.get("source") in common_utils.DOMESTIC_SOURCES),
-                "sources": len(sources),
-                "first": _date(focal[-1]),
-                "last": _date(focal[0]),
-            },
+            "facts": _facts(focal, recent_cut),
             "profile": {
                 "aliases": _aliases(entity, display, profile, resolver),
                 "korean": entity.korean[:3],
@@ -942,28 +1377,98 @@ def build(events, aliases, profiles, known, curation, iocs_by_url=None, kev_ids=
         page["summary"] = summarize(page)
         pages[slug] = page
 
+    add_campaign_pages(events, curation, resolver, chosen, pages, slugs, focal_by_key, url_entities,
+                       iocs_by_url, kev_ids, recent_cut)
+
     titles = {name_key(page["title"]) for page in pages.values()}
     for page in pages.values():
         own = name_key(page["title"])
         page["profile"]["aliases"] = [name for name in page["profile"]["aliases"]
                                       if name_key(name) == own or name_key(name) not in titles]
 
-    for key, entity in chosen.items():
-        slug = slugs[key]
+    for key, slug in slugs.items():
+        page = pages[slug]
+        # 캠페인 문서의 연관 그룹·악성코드 칸에 이미 있는 문서는 관련 문서에서 뺀다
+        listed = {row["id"] for row in page["profile"].get("actors", []) + page["profile"].get("malware", [])}
         shared = Counter()
         for event in focal_by_key[key]:
             shared.update(other for other in url_entities[event["url"]] if other != key)
-        pages[slug]["related"] = [{"id": slugs[other], "title": pages[slugs[other]]["title"], "shared": count}
-                                  for other, count in shared.most_common(RELATED_LIMIT) if count >= 2]
-        page = pages[slug]
+        page["related"] = [{"id": slugs[other], "title": pages[slugs[other]]["title"], "shared": count}
+                           for other, count in _ranked(shared)
+                           if count >= 2 and slugs[other] not in listed][:RELATED_LIMIT]
+        profile = page["profile"]
         index[slug] = {
             "title": page["title"], "korean": page["korean"], "kinds": page["kinds"], "paths": page["paths"],
-            "aliases": page["profile"]["aliases"][:ALIAS_LIMIT],
+            "aliases": profile["aliases"][:ALIAS_LIMIT],
             "total": page["facts"]["total"], "recent": page["facts"]["recent"],
             "domestic": page["facts"]["domestic"], "last": page["facts"]["last"],
-            "label": (page["profile"]["type"] or {}).get("label") or (page["profile"]["country"] or {}).get("label") or "",
+            "label": ((profile.get("campaign") or {}).get("label") or (profile.get("type") or {}).get("label")
+                      or (profile.get("country") or {}).get("label") or ""),
         }
     return {"tree": _tree(index), "pages": index}, pages
+
+
+def add_campaign_pages(events, curation, resolver, chosen, pages, slugs, focal_by_key, url_entities,
+                       iocs_by_url, kev_ids, recent_cut):
+    """공격 캠페인 문서를 pages에 더한다. 문서 키는 그룹·악성코드와 겹치지 않게 "campaign:" 접두사를 붙인다."""
+    page_of, taken = {}, set()
+    for key, entity in chosen.items():
+        page = pages[slugs[key]]
+        for name in [entity.canonical, page["title"]] + list(entity.variants):
+            taken.add(campaign_key(name))
+        for name in [entity.canonical, page["title"]] + list(entity.variants) + sorted(entity.aliases):
+            page_of.setdefault(name_key(name), page)
+    articles = list({event["url"]: event for event in events
+                     if event.get("url") and not skip_article(event, CAMPAIGN_SKIP_CATEGORIES)}.values())
+    campaigns = discover_campaigns(articles, curation, taken)
+    picked = {}
+    for key, campaign in campaigns.items():
+        pattern = campaign.pattern()
+        focal = sorted((event for event in articles if pattern.search(_blob(event))), key=_date, reverse=True)
+        if campaign_eligible(campaign, focal, resolver, key in curation["pin"]):
+            picked[key] = (pattern, focal)
+    for key, (pattern, focal) in sorted(picked.items(), key=lambda kv: -len(kv[1][1])):
+        campaign = campaigns[key]
+        lead = lead_articles(campaign, focal, pattern)
+        story = lead if len(lead) >= MIN_ARTICLES else focal
+        kind, basis = classify_campaign(campaign, focal, lead, curation)
+        display = campaign.display(curation, kind)
+        slug = slugify(display)
+        while slug in pages:
+            slug += "-2"
+        country, country_basis = ("", "") if kind == "takedown" else infer_country(
+            campaign, {}, display, focal, curation)
+        actors, malware = campaign_links(focal, resolver, page_of, key)
+        page = {
+            "schema_version": SCHEMA_VERSION,
+            "id": slug,
+            "title": display,
+            "korean": campaign.korean[0] if campaign.korean else "",
+            "kinds": ["operation" if kind == "takedown" else "campaign"],
+            "paths": [CAMPAIGN_LEAVES[kind]],
+            "facts": _facts(focal, recent_cut),
+            "profile": {
+                "aliases": _campaign_aliases(campaign, display),
+                "korean": campaign.korean[:3],
+                "country": ({"code": country, "label": COUNTRY_LABELS.get(country, country), "basis": country_basis}
+                            if country else None),
+                "campaign": {"id": kind, "label": CAMPAIGN_LABELS[kind], "basis": basis},
+                "actors": actors,
+                "malware": malware,
+            },
+            "timeline": build_timeline(story, pattern),
+            "techniques": pick_techniques(focal),
+            "cves": pick_cves(focal, kev_ids),
+            "iocs": pick_iocs(focal, iocs_by_url),
+            "actions": pick_actions(focal, frozenset(event.get("url") for event in lead), pattern),
+        }
+        page["summary"] = summarize_campaign(page)
+        doc_key = "campaign:" + key
+        pages[slug] = page
+        slugs[doc_key] = slug
+        focal_by_key[doc_key] = focal
+        for event in focal:
+            url_entities[event["url"]].add(doc_key)
 
 
 def summarize(page):
@@ -1038,7 +1543,11 @@ def publish(data_dir, events_path=None, now=None):
         return 0
     oldest = now - timedelta(days=WINDOW_DAYS)
     all_events = list(ioc_feed.records(events_path, oldest, include_all=True))
-    articles = [event for event in all_events if event.get("ai_summary") or event.get("body_chars")]
+    # 수집 시각이 기간 안이어도 게시일이 오래된 글은 '최근 180일' 기사가 아니다. 새로 추가한 출처가 RSS에 싣고
+    # 있던 옛 글(Elastic의 2022년 Cobalt Strike 글 등)이 최근 활동과 '기간'에 실렸다.
+    first_day = oldest.date().isoformat()
+    articles = [event for event in all_events
+                if (event.get("ai_summary") or event.get("body_chars")) and _date(event) >= first_day]
     if not articles:
         # 읽은 기사가 없으면 지난 문서를 그대로 둔다 — 아래의 오래된 문서 정리가 전부 지우지 않게.
         return 0
