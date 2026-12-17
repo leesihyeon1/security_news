@@ -773,9 +773,13 @@ def _queue_rows(client, rows, now):
                 queued += 1
                 used += 1
         row["auto_analysis"] = dict(outcome, checked_at=now.isoformat())
+        # 이력에는 지금 묶음의 기사만 남긴다. 날마다 합집합으로 쌓으면 기록이 수백 건으로 불어나
+        # 기사 일부만 겹치는 새 캠페인까지 같은 묶음으로 잡힌다. 실측(2026-12-17): 238건이 된
+        # "cairn" 기록을 NemesIIS가 물려받아 CAIRN의 시도 횟수 때문에 재시도 기회를 잃을 뻔했다.
+        # 창이 하루씩 밀려도 묶음 대부분은 그대로라 다음 회차의 같은 묶음 판정은 유지된다.
         records[key] = dict(previous, **outcome,
                             names=sorted(names | set(previous.get("names") or [])),
-                            refs=sorted(refs | set(previous.get("refs") or [])), checked_at=now.isoformat())
+                            refs=sorted(refs), checked_at=now.isoformat())
     # 구형 queued 목록은 성공 이력이 아니므로 그대로 차단 목록으로 승계하지 않는다.
     records = dict(sorted(records.items(), key=lambda pair: pair[1].get("checked_at") or "")[-500:])
     common_utils.save_json_state(QUEUE_STATE_FILE, {"version": 2, "records": records, "daily": {"date": today, "count": used}})

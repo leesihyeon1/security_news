@@ -449,6 +449,23 @@ def test_history_of_a_campaign_sharing_one_article_is_not_reused(client):
     assert candidate["auto_analysis"]["status"] == "queued"
 
 
+def test_history_keeps_the_current_bundle_instead_of_every_article_ever_seen(client):
+    # 실측(2026-12-17): 이력이 기사 묶음을 날마다 합집합으로 쌓아 "cairn" 기록이 238건이
+    # 되었고, 새 캠페인 NemesIIS가 그 이력과 CAIRN의 시도 횟수를 물려받았다.
+    first = row("n1", ["NemesIIS"])
+    first["items"].append(dict(first["items"][0], ref="old"))
+    radar.queue_deep_analysis([first], now=NOW)
+    later = row("n1", ["NemesIIS"])
+    later["items"].append(dict(later["items"][0], ref="new"))
+    radar.queue_deep_analysis([later], now=NOW)
+    record = json.loads(radar.QUEUE_STATE_FILE.read_text(encoding="utf-8"))["records"]["nemesiis"]
+    assert record["refs"] == ["n1", "new"]
+    other = row("old", ["OtherRat"])
+    other["items"].append(dict(other["items"][0], ref="x1"))
+    assert radar.queue_deep_analysis([other], now=NOW) == 1
+    assert "otherrat" in json.loads(radar.QUEUE_STATE_FILE.read_text(encoding="utf-8"))["records"]
+
+
 def test_manual_analysis_of_an_unrelated_side_article_is_not_campaign_completion(client):
     candidate = row()
     candidate["items"].append({"ref": "product-news", "url": "https://news.example/p",
