@@ -95,3 +95,13 @@ def test_extraction_stops_at_quotes_and_korean_particles():
     values = [i["value"] for i in common_utils.extract_iocs(text) if i["type"] in {"url", "domain"}]
     assert values == ["http://45.10.20.31/bins/win.exe", "https://cdn.update-check.work/api",
                       "http://45.10.20.60/trace.axd"]
+
+
+def test_feed_keeps_one_url_but_a_host_listed_on_its_own_stays():
+    import ioc_feed
+
+    url = "https://vendor.example/report"
+    rows = ioc_feed.article_iocs("C2 서버는 hxxps[:]//node-a[.]net/gate 입니다.", url)
+    assert [(r["type"], r["value"]) for r in rows] == [("url", "https://node-a.net/gate")]
+    rows = ioc_feed.article_iocs("C2 서버는 hxxps[:]//node-a[.]net/gate 입니다.\n침해 지표\nnode-a[.]net", url)
+    assert {r["value"] for r in rows} == {"https://node-a.net/gate", "node-a.net"}
