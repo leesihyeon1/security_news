@@ -708,7 +708,10 @@ DEFANGED_DOMAIN_RE = re.compile(
     r"\b[A-Za-z0-9][A-Za-z0-9-]*(?:(?:\.|\[\.\])[A-Za-z0-9-]+)*\[\.\][A-Za-z]{2,}\b",
     re.ASCII,
 )
-HXXP_URL_RE = re.compile(r"\bhxxps?://[^\s\"'<>]+", re.IGNORECASE)
+# 국문 보고서는 URL을 “…”·″…″로 감싸고 조사를 바로 붙인다("…/win.exe”를"). 따옴표와 한글에서
+# 끊지 않으면 "…/win.exe”를"이 그대로 지표가 되어 차단 목록에 엉뚱한 값이 오른다(실측 2026-12-17,
+# 안랩 ASEC NemesIIS 보고서).
+HXXP_URL_RE = re.compile(r"\bhxxps?://[^\s\"'<>“”‘’″′\u3131-\u318e\uac00-\ud7a3]+", re.IGNORECASE)
 
 # 16진수 덩어리가 해시가 아니라 도메인의 한 조각인 경우가 있다.
 #
@@ -740,6 +743,8 @@ NON_TLD_FILE_EXTENSIONS = {
     "png", "jpg", "jpeg", "gif", "svg", "ico", "txt", "log", "exe", "dll", "msi",
     "ps1", "bat", "cmd", "vbs", "hta", "lnk", "scr", "sys", "jar", "apk", "dmg",
     "iso", "img", "doc", "docx", "xls", "xlsx", "pdf", "rar", "7z", "gz", "tar", "tmp",
+    # ASP.NET 처리기(trace.axd 등). 경로의 파일명이 도메인으로 잡혀 RDAP 조회까지 갔다.
+    "axd", "ashx", "asmx", "ascx",
 }
 HOSTNAME_RE = re.compile(
     r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$", re.I)

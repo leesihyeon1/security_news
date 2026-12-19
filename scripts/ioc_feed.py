@@ -384,7 +384,11 @@ def article_iocs(text, url):
         if written:
             item["explicit"] = True
         out.append(item)
-    return out
+    # 실린 URL의 호스트는 따로 싣지 않는다(위 _explicit_values와 같은 뜻). "C2 서버는 https://x/gate"의
+    # x도 C2 역할을 받지만 피드에는 URL 하나면 된다. 글쓴이가 호스트를 따로 적었으면 남긴다.
+    url_hosts = {common_utils.host_from_indicator(item["value"]) for item in out if item["type"] == "url"}
+    return [item for item in out if item["type"] == "url" or item.get("explicit")
+            or str(item["value"]).lower() not in url_hosts]
 
 
 def _backfill(path):
