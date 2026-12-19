@@ -300,20 +300,82 @@ def threat_types(item, text):
 ARTICLE_IOC_LIMIT = 300
 
 
+def ioc_body_text(containers):
+    """Keep block boundaries without treating HTML source indentation as a new row."""
+    from bs4 import NavigableString
+
+    blocks = {"p", "br", "li", "tr", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "div"}
+    parts = []
+    for container in containers:
+        previous = None
+        for node in container.descendants:
+            if node.name == "br":
+                parts.append("\n")
+            if type(node) is not NavigableString or not node.strip():
+                continue
+            block = node.find_parent(blocks)
+            if block is not previous:
+                parts.append("\n")
+            parts.append(str(node) if block and block.name == "pre" else " ".join(node.split()))
+            previous = block
+        parts.append("\n")
+    return " ".join(parts).strip()[:200000]
+
+
+IOC_HEADING = re.compile(
+    r"(?:iocs?|indicators? of compromise|침해\s*(?:사고\s*)?지표|침해\s*흔적)"
+    r"(?:\s*\((?:iocs?|indicators? of compromise)\))?\s*[:：]?", re.I)
+IOC_ROW = re.compile(
+    r"(?:[-*•]\s*)?(?:(?:domains?|urls?|ip(?:v4| address)?|도메인|주소)(?:\s*[:：]\s*|\s+))?"
+    r"(?P<value>\S+)", re.I)
+
+
+def listed_values(lines):
+    """Only standalone values in an explicit IOC list qualify without a role."""
+    values = set()
+    active = False
+    for line in lines:
+        if IOC_HEADING.fullmatch(line.strip("[] ")):
+            active = True
+        elif active:
+            if re.fullmatch(r"(?:type value|유형 값|domains?|urls?|ip addresses|ips?|도메인|해시|sha-?256|md5)[:：]?", line, re.I):
+                continue
+            match = IOC_ROW.fullmatch(line)
+            if not match or "." not in match["value"]:
+                if not re.fullmatch(r"(?:(?:sha-?256|sha-?1|md5)\s+)?[a-f0-9]{32,64}", line, re.I):
+                    active = False
+                continue
+            values.add(match["value"].rstrip(".,;"))
+    return values
+
+
 def article_iocs(text, url):
     """Look for context in the source body before the collector discards it."""
     if not text:
         return []
+    text = text.replace("[:]", ":").replace("：", ":").replace("\u200b", "")
+    # URL 전체를 먼저 식별해 경로 안의 호스트를 독립 도메인으로 중복 수집하지 않는다.
+    explicit = _explicit_values(text)
+    text = re.sub(r"\bhxxp(?=s?://)", "http", text, flags=re.I)
+    text = re.sub(r"(?<=[a-z0-9-])[ \t]*(?:\[[ \t]*(?:\.|dot)[ \t]*\]|\(\.\))[ \t]*(?=[a-z0-9])",
+                  ".", text, flags=re.I)
+    text = re.sub(r"(?<=[a-zA-Z0-9])(?=(?:입니다|이다|에서|으로|은|는|이|가|을|를|로|와|과)(?![가-힣]))", " ", text)
+    lines = [line for raw in text.splitlines() if (line := common_utils.clean_text(raw))]
+    listed = listed_values(lines)
+    text = "\n".join(lines)
+    scan = "\n".join(sorted(listed) + [text]) if listed else text
     # 추출은 URL·도메인을 먼저, 해시를 나중에 담는다 — 80개로 자르면 도메인이 많은 글(Check Point 실측 176개)에서
     # 해시가 잘렸다. 원문 전체를 읽는 만큼 넉넉히 받고, 실을지는 아래 역할 판정이 정한다.
-    rows = [row for row in source_evidence.extract_report_iocs(text, limit=ARTICLE_IOC_LIMIT)
+    rows = [row for row in source_evidence.extract_report_iocs(scan, limit=ARTICLE_IOC_LIMIT)
             if indicator(row) and _parsable(row)]
     rows, _ = source_evidence.filter_iocs(rows, [url])
-    assessed = source_evidence.assess_iocs(rows, [{"url": url, "text": text}])
-    explicit = _explicit_values(text)
+    context = re.sub(r"(?<=:)\n", " ", text).replace("\n", ". ")
+    assessed = source_evidence.assess_iocs(rows, [{"url": url, "text": context}])
     out = []
     for row in assessed:
-        written = str(row["value"]).lower() in explicit
+        in_list = (row["value"] in listed and row.get("role") == "unknown"
+                   and row.get("evidence") != source_evidence.CONFLICT_EVIDENCE)
+        written = str(row["value"]).lower() in explicit or in_list
         # IOC 표기로 적힌 값은 역할이 적혀 있지 않아도 받는다(참고 링크·정찰 대상은 build가 뺀다).
         if not (row.get("actionable") or row["type"] in HASH_LENGTHS or written):
             continue

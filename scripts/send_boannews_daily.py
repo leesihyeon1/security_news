@@ -11,6 +11,7 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import common_utils
+import ioc_feed
 
 # Windows 콘솔(cp949)에서 특수문자 출력이 죽지 않도록 UTF-8로 강제
 for stream in (sys.stdout, sys.stderr):
@@ -110,6 +111,8 @@ def fetch_article_body(url, article=None):
             break
 
     if container is not None:
+        if article is not None:
+            article["ioc_article"] = ioc_feed.article_iocs(ioc_feed.ioc_body_text([container]), url)
         body = container.get_text(" ", strip=True)
     else:
         print("[-] 본문 컨테이너를 찾지 못했습니다: {}".format(url))
@@ -466,6 +469,7 @@ def main():
                 relevance=enrichment.get("relevance") or "",
                 confidence=enrichment.get("confidence") or "",
                 iocs=article.get("iocs"),
+                ioc_article=article.get("ioc_article"),
                 attack_techniques=article.get("attack_techniques"),
                 pirs=enrichment.get("pirs"),
                 published_at=parse_rss_datetime(article["pub_date"]) or article.get("article_published_at") or "",

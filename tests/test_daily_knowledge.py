@@ -13,7 +13,13 @@ GOOD = """[제목]
 [뜻]
 다른 곳에서 보낸 요청을 통해 컴퓨터에서 프로그램 명령을 실행하는 것을 뜻합니다.
 [뉴스에서 왜 중요할까]
-보도된 IIS 취약점은 로그인을 거치기 전에도 악용될 수 있어, 계정이 없는 사람도 서버에 명령을 실행할 수 있습니다."""
+보도된 IIS 취약점은 로그인을 거치기 전에도 악용될 수 있어, 계정이 없는 사람도 서버에 명령을 실행할 수 있습니다.
+[질문]
+로그인 기록이 없으면 서버가 안전할까요?
+[확인할 기록]
+웹 요청 시각과 서버에서 새 프로그램이 실행된 시각을 비교하세요.
+[판단 기준]
+의심스러운 요청 직후 낯선 프로그램이 실행됐다면 정상 작업인지 확인하세요."""
 
 
 def test_valid_card_is_attached_with_issue_and_source():
@@ -57,6 +63,16 @@ def test_failure_leaves_no_card_and_weekly_or_unready_reports_are_skipped():
     for payload in ({"period": "weekly", "briefing": {"status": "ready", "issues": [ISSUE]}},
                     {"period": "daily", "briefing": {"status": "needs_summary", "issues": [ISSUE]}}):
         assert daily_knowledge.attach(payload, llm=lambda prompt: GOOD) is None
+
+
+def test_checks_need_a_question_evidence_and_a_decision():
+    card = daily_knowledge.parse(GOOD)
+    assert not daily_knowledge.problem(card, ISSUE)
+    assert "질문" in daily_knowledge.problem(dict(card, question="상황 설명"), ISSUE)
+    assert "조건" in daily_knowledge.problem(dict(card, decision="로그를 열어 자세히 살펴보세요."), ISSUE)
+    assert "일반론" in daily_knowledge.problem(dict(card, check="정기적으로 점검하고 모니터링을 강화하세요."), ISSUE)
+    assert "설정·파일" in daily_knowledge.problem(dict(card, check="web.config 파일의 변경 내용을 확인하세요."), ISSUE)
+    assert "비었습니다" in daily_knowledge.problem(daily_knowledge.parse(GOOD.split("[질문]")[0]), ISSUE)
 
 
 def test_model_error_does_not_break_the_report():

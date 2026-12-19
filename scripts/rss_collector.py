@@ -312,7 +312,7 @@ def fetch_article_body(feed, url, article=None):
             article["ioc_images"] = ioc_image_ocr.article_images(containers, url)
         text = common_utils.clean_text(" ".join(container.get_text(" ", strip=True) for container in containers))
         if article is not None:
-            article["ioc_text"] = text[:IOC_TEXT_MAX_CHARS]
+            article["ioc_text"] = ioc_feed.ioc_body_text(containers)
         return text[:BODY_MAX_CHARS]
 
     print("[-] 본문 컨테이너를 찾지 못해 RSS 내용으로 대체합니다: {}".format(url))
@@ -336,10 +336,11 @@ def main_content_node(soup):
     return best
 
 
-def _chosen_body(article, source, text):
+def _chosen_body(article, source, text, evidence):
     """고른 본문을 기록한다. 본문은 BODY_MAX_CHARS로 자르고, IOC용 원문(ioc_text)은 자르지 않고 둔다."""
     article["body_source"] = source
-    article["ioc_text"] = text[:IOC_TEXT_MAX_CHARS]
+    article["ioc_text"] = evidence[:IOC_TEXT_MAX_CHARS]
+    article["ioc_article"] = ioc_feed.article_iocs(article["ioc_text"], article.get("link", ""))
     return text[:BODY_MAX_CHARS]
 
 
@@ -350,19 +351,22 @@ def resolve_body(feed, article):
         scraped = fetch_article_body(feed, article["link"], article)
         scraped_full = article.pop("ioc_text", "") or scraped
         if len(scraped) >= MIN_BODY_CHARS_FOR_FULL_CLASSIFICATION:
-            return _chosen_body(article, "article", scraped_full)
-    texts = [(html_to_text(article.get(field)), source)
+            return _chosen_body(article, "article", scraped, scraped_full)
+    texts = [(html_to_text(article.get(field)), source, field)
              for field, source in (("content_html", "rss_content"), ("summary_html", "rss_summary"))]
-    for text, source in texts:
-        if len(text) >= MIN_BODY_CHARS_FOR_FULL_CLASSIFICATION:
-            return _chosen_body(article, source, text)
-    if scraped:
-        return _chosen_body(article, "article", scraped_full)
-    for text, source in texts:
-        if text:
-            return _chosen_body(article, source, text)
+    for text, source, field in texts:
+        if text and len(text) >= MIN_BODY_CHARS_FOR_FULL_CLASSIFICATION:
+            break
+    else:
+        if scraped:
+            return _chosen_body(article, "article", scraped, scraped_full)
+        text, source, field = next((row for row in texts if row[0]), ("", "", ""))
+    if text:
+        evidence = ioc_feed.ioc_body_text([BeautifulSoup(article[field], "html.parser")])
+        return _chosen_body(article, source, text, evidence)
     article["body_source"] = "title_only"
     article["ioc_text"] = ""
+    article["ioc_article"] = []
     return ""
 
 
@@ -600,7 +604,6 @@ def collect_feed(feed, dry_run=False, enrich_enabled=True, limit=None):
         article["cves"] = common_utils.extract_cves(article["title"], article["body"])
         ioc_text = article.get("ioc_text") or article["body"]
         article["iocs"] = common_utils.extract_iocs(ioc_text)
-        article["ioc_article"] = ioc_feed.article_iocs(ioc_text, article["link"])
         article["attack_techniques"] = common_utils.extract_attack_techniques(article["title"], article["body"])
 
     epss_scores = common_utils.fetch_epss_scores(
