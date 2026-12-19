@@ -213,7 +213,7 @@ def assess_evidence(events, names):
     elif (negative and not outweighed) or (primary and all(e.get("exploitation_status") == "poc" for e in primary)):
         activity, activity_label = "unconfirmed", "실전 사용 미확인"
     elif observed:
-        activity, activity_label = "reported", "실제 공격 보고 있음"
+        activity, activity_label = "reported", "실제 공격 보고됨"
     else:
         activity, activity_label = "unknown", "실제 공격 확인 필요"
     evidence_events = ((observed + negative) if outweighed else (negative + observed)) or primary or (

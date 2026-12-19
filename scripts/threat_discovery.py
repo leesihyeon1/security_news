@@ -21,6 +21,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import common_utils
 import threat_dashboard as td
 
 RELATIVE_OUTPUT = "dashboard/data/threat-discovery.json"
@@ -391,6 +392,7 @@ def public_facts(facts, evidence):
             "active_reports": facts["active_reports"], "kev": facts["kev"], "actors": facts["actors"],
             "malware": facts["malware"], "products": facts["products"], "cves": facts["cves"], "techniques": techniques,
             "evidence": [{"ref": "A{}".format(i), "title": a["title"], "url": a["url"], "source": a["source"],
+                          "source_label": common_utils.source_label(a["source"]),
                           "date": a["day"].isoformat()} for i, a in enumerate(evidence, 1)]}
 
 

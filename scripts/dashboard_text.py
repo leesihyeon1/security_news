@@ -127,6 +127,29 @@ def is_korean_text(text):
     return len(re.findall(r"[가-힣]", text or "")) >= 4
 
 
+# 항목의 시작 표시. 번호가 하나라도 있으면 번호 줄만 새 항목이고, 번호가 없으면 글머리표나 굵은 제목이 새 항목이다.
+ITEM_STARTS = (re.compile(r"^\d+[.)]"), re.compile(r"^(?:[-*•]\s|\*\*)"))
+
+
+def _section_items(body):
+    """Join an item's continuation lines so a heading and its explanation stay one item.
+
+    2026-11-02 주간과 2026-12-16 재생성 시험에서 모델이 '1. **제목**' 다음 줄에 설명을 써,
+    줄마다 항목으로 잘린 탓에 '제목만·설명만' 항목이 생기고 권고 조치와 순서가 어긋났다.
+    """
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    for start in ITEM_STARTS:
+        if any(start.match(line) for line in lines):
+            items = []
+            for line in lines:
+                if start.match(line) or not items:
+                    items.append(line)
+                else:
+                    items[-1] += " " + re.sub(r"^[-*•]\s+", "", line)
+            return items
+    return lines
+
+
 def public_narrative(text):
     """Preserve the report sections without publishing private or English prose."""
     headers = ("총평", "핵심 위협 TOP 3", "권고 조치")
@@ -136,10 +159,11 @@ def public_narrative(text):
     sections = []
     for header in headers:
         body = public_text(bodies.get(header, ""))
-        lines = [line.strip() for line in body.splitlines() if is_korean_text(line)]
-        if header != "총평":
-            lines = ["{}. {}".format(i + 1, re.sub(r"^(?:\d+[.)]|[-*])\s*", "", line))
-                     for i, line in enumerate(lines[:3])]
+        if header == "총평":
+            lines = [line.strip() for line in body.splitlines() if is_korean_text(line)]
+        else:
+            items = [re.sub(r"^(?:\d+[.)]\s*|[-*•]\s+)", "", item) for item in _section_items(body)]
+            lines = ["{}. {}".format(i + 1, item) for i, item in enumerate([item for item in items if is_korean_text(item)][:3])]
         sections.append("[{}]\n{}".format(header, "\n".join(lines) or "한국어 요약을 준비하지 못했습니다. 관련 기사와 판단 근거를 확인해 주세요."))
     return "\n\n".join(sections)
 

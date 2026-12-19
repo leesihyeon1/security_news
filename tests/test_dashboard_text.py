@@ -150,3 +150,18 @@ def test_narrative_preserves_original_sections_and_korean_body():
     empty = public_narrative("[핵심 위협 TOP 3]\n\n[권고 조치]\n패치를 적용하는 것이 좋습니다.")
     assert "1. [권고 조치]" not in empty
     assert "한국어 요약을 준비하지 못했습니다" in empty
+
+
+def test_explanation_on_the_next_line_stays_with_its_heading():
+    """2026-11-02 주간: 제목 다음 줄의 설명이 별도 항목이 돼 '제목만·설명만' 위협이 실렸다."""
+    text = ("[총평]\n이날 흐름입니다.\n[핵심 위협 TOP 3]\n"
+            "1. **Genesys 내부 시스템 무단 접근**\n공격 그룹이 LMS와 CRM에 접근했습니다.\n"
+            "2. **소니 회원 DB 해킹**\n   - 260만 건의 개인정보가 유출됐습니다.\n"
+            "3. **경계 장비 취약점 악용** 패치가 공개됐습니다.\n"
+            "[권고 조치]\n1. 접근 기록을 점검하세요.\n2. 비밀번호를 바꾸세요.\n3. 패치를 적용하세요.")
+    threats = re.findall(r"(?m)^\d+\. (.+)$", public_narrative(text).split("[권고 조치]")[0])
+    assert threats == ["**Genesys 내부 시스템 무단 접근** 공격 그룹이 LMS와 CRM에 접근했습니다.",
+                       "**소니 회원 DB 해킹** 260만 건의 개인정보가 유출됐습니다.",
+                       "**경계 장비 취약점 악용** 패치가 공개됐습니다."]
+    unnumbered = public_narrative("[핵심 위협 TOP 3]\n**첫 위협** 설명입니다.\n**둘째 위협**\n둘째 설명입니다.\n[권고 조치]\n조치입니다.")
+    assert "1. **첫 위협** 설명입니다.\n2. **둘째 위협** 둘째 설명입니다." in unnumbered
