@@ -2716,25 +2716,37 @@ def _public_narrative_problem(narrative, issue_count):
     return ""
 
 
-def ai_public_narrative(period_label, stats, cards, *, articles=None, period="daily", issues=None):
-    from report_briefing import CVE_RE, parse_narrative, select_issues, with_issue_overview
+def ai_public_narrative(period_label, stats, cards, *, articles=None, period="daily", issues=None, context=None):
+    """Write the public Korean summary. stats is kept for older callers; counts stay out of the prose."""
+    from report_briefing import CVE_RE, overview_problem, parse_narrative, select_issues, with_issue_overview
     issues = issues if issues is not None else select_issues(cards, articles or [])
     if not issues:
         raise RuntimeError("Public Korean AI narrative failed quality checks: 요약할 근거가 부족합니다")
-    facts = {"period": period_label, "total": stats["total"], "issues": [
+    context = list(context or [])
+    facts = {"period": period_label, "issues": [
         {"id": issue["id"], "issue": issue["title"], "summary": issue["summary"],
          "remediation": issue["action"], "products": issue["products"], "cves": issue.get("cves", []),
          "sources": [{"title": source["title"], "url": source["url"]}
                      for source in issue["sources"][:4]]}
-        for issue in issues]}
+        for issue in issues], "context": context}
+    span = "이번 주" if period == "weekly" else "이날"
+    # 총평은 예전에 이슈별 첫 문장 목록으로 덮어써져 핵심 위협을 되풀이했다(2026-12-19 사용자 지적).
+    # 이제 AI가 기간 전체를 요약하고, overview_problem을 통과하지 못하면 그 목록으로 대신한다.
     prompt = """공개 보안 대시보드의 AI 요약을 한국어 존댓말로 작성하세요.
 아래 자료에 있는 사실만 사용하고 조직의 보유 자산이나 내부 시스템을 추측하지 마세요.
-제품명·CVE·공격자 이름 외에는 영문 문장을 쓰지 마세요. 다음 형식을 정확히 지키세요.
-total은 수집된 기사·취약점 레코드 건수이지 서로 다른 사고·이슈 수가 아닙니다. 수치를 언급할 때는 "수집 건수"로만 표현하세요.
+설명은 한국어 문장으로 씁니다. 제품·기관·악성코드·공격 그룹·파일·도메인 이름과 CISA·KEV 같은 약어는 한글로 음차하지 말고 자료의 원문 표기를 그대로 씁니다('umpdc.dll'을 '엄피디씨닷디엘엘'로, 'CISA KEV'를 '시사 케브'로 쓰지 않습니다). '하였습니다'보다 '했습니다'처럼 자연스러운 표현을 쓰고, '로테이션', '순환 조치' 같은 번역투 대신 '교체'처럼 쉬운 말을 쓰세요.
+다음 형식을 정확히 지키세요.
 [총평]
-선정한 이슈별로 사건명과 핵심 영향을 한 줄씩 적습니다. 총평은 아래 위협 항목에서 같은 순서로 다시 구성됩니다.
+""" + span + """의 위협 흐름 전체를 2~3문장의 이어진 글로 요약합니다. 목록·번호·줄바꿈 없이 350자 이내로 씁니다.
+첫 문장은 issues와 context를 아울러 """ + span + """ 두드러진 위협의 공통 흐름을 말합니다.
+다음 문장은 가장 시급한 위협과 그 근거(실제 악용, 침해 정황 등 자료에 있는 사실)를 쓰고, context의 국내외 사고나 캠페인을 함께 짚습니다.
+마지막 문장은 가장 먼저 할 대응을 대상과 행동이 드러나게 씁니다.
+실제 악용이 확인된 것과 악용 시도·의심 단계를 구분하고, 서로 다른 공격 그룹이나 사건을 한 주어로 묶지 마세요.
+같은 사건을 두 번 쓰지 말고, 건수를 나열하거나 아래 핵심 위협 문장을 그대로 옮기지 마세요.
+context는 총평에만 쓰고 핵심 위협과 권고 조치에는 넣지 마세요. context의 region은 사건이 일어난 곳이 아니라 보도한 매체의 지역입니다.
+context의 사건은 핵심 위협과 인과를 지어내 잇지 말고 별개 사건으로 짧게 소개합니다.
 [핵심 위협 TOP 3]
-자료의 issues를 순서대로 정확히 같은 개수만 설명합니다. 각 항목은 '1. **짧은 한국어 제목** 한국어 설명' 형식입니다.
+자료의 issues를 순서대로 정확히 같은 개수만 설명합니다. 각 항목은 '1. **짧은 한국어 제목** 한국어 설명' 형식의 한 줄입니다. 제목 뒤에서 줄을 바꾸지 마세요.
 제목에는 자료에 명시된 기관명·제품명·악성코드명·캠페인명 중 사건을 식별하는 이름과 핵심 행위를 넣습니다.
 설명의 첫 문장에는 확인된 영향과 중요한 피해 규모 또는 서비스명을 함께 씁니다. 둘째 문장은 필요한 배경을 보충합니다.
 공개된 사실, 별도로 제기된 의혹, 예상되는 영향을 구분합니다. 취약점이 언급된 제품과 실제 악용이 확인된 제품을 혼동하거나 서로 다른 사건의 원인과 결과를 합치지 마세요.
@@ -2750,7 +2762,8 @@ remediation이 비어 있어도 summary에 명시된 침투 경로와 지속성�
     prompt += ("\n주간 보고서입니다. 한 주 동안 반복된 노출면과 점검 우선순위를 설명하세요. "
                "전주 자료가 없으므로 증가·신규·최초 발생을 추정하지 마세요." if period == "weekly" else
                "\n일간 보고서입니다. 해당 집계 기간의 우선 확인 사항과 초동 점검에 집중하세요.")
-    problem = ""
+    known_cves = set(CVE_RE.findall(json.dumps(facts, ensure_ascii=False).upper()))
+    problem, fallback, fallback_reason = "", "", ""
     for attempt in range(2):
         retry_hint = ("\n이전 답의 문제: " + problem + ". 원자료에 맞춰 수정하세요.\n") if attempt else ""
         result = common_utils.llm_generate(prompt + retry_hint, timeout=180, nvidia_max_attempts=1) or ""
@@ -2764,19 +2777,27 @@ remediation이 비어 있어도 summary에 명시된 침투 경로와 지속성�
                 if mentioned - allowed:
                     problem = "다른 이슈의 CVE 또는 근거에 없는 CVE를 사용했습니다"
                     break
+        if problem:
+            continue
+        # 항목은 통과했다. 총평만 기간 전체 요약이 못 되면 한 번 더 받고, 끝내 안 되면 이슈별 목록으로 대신한다.
+        problem = overview_problem(parsed["overview"], issues, parsed["threats"], known_cves)
         if not problem:
-            return with_issue_overview(cleaned, issues, parsed["threats"])
+            return cleaned
+        fallback, fallback_reason = with_issue_overview(cleaned, issues, parsed["threats"]), problem
+    if fallback:
+        print("[-] 총평이 기간 전체 요약 기준을 통과하지 못해 이슈별 목록으로 대신합니다: " + fallback_reason)
+        return fallback
     raise RuntimeError("Public Korean AI narrative failed quality checks: " + problem)
 
 
 def refresh_public_summary(payload):
-    from report_briefing import bind_briefing, report_articles, select_issues
+    from report_briefing import bind_briefing, report_articles, select_context, select_issues
     issues = select_issues(payload.get("cards"), report_articles(payload))
     if not issues:
         return bind_briefing(payload, [], "")
     narrative = ai_public_narrative(payload.get("period_label") or "", payload.get("stats") or {},
                                     payload.get("cards") or [], period=payload.get("period") or "daily",
-                                    issues=issues)
+                                    issues=issues, context=select_context(payload, issues))
     bind_briefing(payload, issues, narrative)
     import daily_knowledge
     daily_knowledge.attach(payload)
@@ -2932,6 +2953,8 @@ def build_dashboard_payload(title, period, period_label, stats, narrative, highl
                 if c != "미분류"
             ),
             "by_source": dict(stats["by_source"].most_common()),
+            # 화면은 출처 키(nvd, theregister_security) 대신 이 이름을 보여 준다.
+            "source_labels": {source: common_utils.source_label(source) for source in stats["by_source"]},
             "top_actors": stats.get("top_actors") or [],
             "top_malware": stats.get("top_malware") or [],
             "top_cves": stats.get("top_cves") or [],

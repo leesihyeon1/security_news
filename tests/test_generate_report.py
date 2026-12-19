@@ -315,7 +315,8 @@ def test_public_narrative_retries_generic_action(monkeypatch):
     assert "외부 노출을 차단" in narrative
     assert "공식 권고 확인" not in narrative
     assert len(calls) == 2
-    assert "수집된 기사·취약점 레코드 건수" in calls[0]
+    # 총평이 건수 나열로 흐르지 않게 수집 건수는 넘기지 않는다.
+    assert '"total"' not in calls[0] and "건수를 나열하거나" in calls[0]
 
 
 def test_public_narrative_rejects_repeated_generic_action(monkeypatch):

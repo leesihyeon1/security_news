@@ -13,6 +13,9 @@ MISSING_RE = re.compile(
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.I)
 BOLD_HEADING = re.compile(r"^\*\*([^*]+)\*\*\s*")
 SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+")
+NAME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{2,}")
+# 취약점이 아닌 사건·공격. 핵심 위협 셋이 모두 취약점일 때 자리를 내주고, 총평에 국내외 사고로 함께 담는다.
+INCIDENT_CATEGORIES = {"공격캠페인", "침해사고", "개인정보유출", "공급망공격", "랜섬웨어", "악성코드", "피싱사기"}
 
 
 def article_url(value):
@@ -122,10 +125,15 @@ def select_issues(cards, articles, limit=3):
     unique = []
     for row in candidates:
         urls = {s["url"] for s in row["sources"]}
+        # CVE 번호 없는 취약점 기사는 CVE로 겹침을 알 수 없다. 제목의 제조사가 이미 고른 항목의
+        # 제품과 같으면 같은 사건으로 본다("Max-Severity Cisco, Barracuda Edge Device Flaws"는
+        # Barracuda ESG 항목과 같은 KEV 등재 소식이었다, 2026-12-19).
+        words = ({word.casefold() for word in NAME_WORD_RE.findall(row["title"])}
+                 if row["kind"] == "article" and not row["cves"] and row["category"] == "취약점" else set())
         if any(row["id"] == old["id"] or row["summary"] == old["summary"] or
                urls.intersection(s["url"] for s in old["sources"]) or
                (0 < len(row["cves"]) <= 3 and 0 < len(old["cves"]) <= 3 and
-                set(row["cves"]).intersection(old["cves"])) for old in unique):
+                set(row["cves"]).intersection(old["cves"])) or words & _vendors(old) for old in unique):
             continue
         unique.append(row)
     selected = []
@@ -138,12 +146,100 @@ def select_issues(cards, articles, limit=3):
     if len(selected) < limit:
         selected.extend(row for row in unique if row not in selected)
     selected = selected[:limit]
-    # A CVE-only cross-source list must not crowd out a high-priority campaign.
-    campaign = next((row for row in unique if row["kind"] == "article" and
-                     row["level"] == "P1" and not row["cves"]), None)
+    # A CVE-only cross-source list must not crowd out a high-priority campaign. CVE 번호가 없을 뿐인
+    # 취약점 기사는 캠페인이 아니다 — 예전에는 이 자리를 차지해 같은 취약점이 두 번 실렸다.
+    campaign = next((row for row in unique if row["kind"] == "article" and row["level"] == "P1" and
+                     not row["cves"] and row["category"] in INCIDENT_CATEGORIES), None)
     if campaign and campaign not in selected and selected:
         selected[-1] = campaign
     return selected
+
+
+def _vendors(row):
+    """The maker each product name starts with (Barracuda, SonicWall), lower-cased."""
+    return {words[0].casefold() for product in row.get("products") or []
+            if (words := NAME_WORD_RE.findall(str(product)))}
+
+
+# 칼럼·연재·카드뉴스 같은 의견·기획 기사와 월간 동향 정리는 그날의 사고가 아니다(2026-12-18 총평에
+# '[배종찬의 보안 빅데이터]' 칼럼이 국내 공급망 피해처럼 실렸다). 대시보드 regionalCases도 같은 규칙을 쓴다.
+TITLE_TAG_RE = re.compile(r"^\s*[\[【<]([^\]】>]{1,30})[\]】>]")
+NOT_INCIDENT_TAG_RE = re.compile(r"칼럼|연재|카드뉴스|신간|책소개|^인사$|부고|소설|토론|기고|인터뷰|사설|오피니언|論|^[가-힣]{2,4}의\s")
+
+
+def is_incident_report(title):
+    tag = TITLE_TAG_RE.match(title or "")
+    return not (tag and NOT_INCIDENT_TAG_RE.search(tag[1].strip())) and "동향" not in (title or "")
+
+
+def select_context(payload, issues, limit=2):
+    """Domestic and overseas incidents the overview should mention besides the top issues.
+
+    핵심 위협 셋이 모두 취약점인 날에도 총평이 하루 전체를 다루도록, 핵심 위협에 들지 않은
+    국내외 사고·캠페인을 지역마다 하나씩 먼저 고른다(P1 우선)."""
+    seen = {source["url"] for issue in issues for source in issue.get("sources") or []}
+    seen |= {issue.get("url") for issue in issues if issue.get("url")}
+    rows = []
+    # region은 사건이 일어난 곳이 아니라 보도한 매체의 지역이다(대시보드의 국내·해외 구분과 같다).
+    for region, label in (("domestic", "국내 보도"), ("overseas", "해외 보도")):
+        for row in (payload.get(region) or {}).get("highlights", []):
+            url = article_url(row.get("url"))
+            summary = public_text(row.get("summary") or "")
+            if (row.get("level") not in ("P1", "P2") or row.get("category") not in INCIDENT_CATEGORIES or
+                    not is_incident_report(row.get("title")) or
+                    not url or url in seen or not re.search(r"[가-힣]", summary) or MISSING_RE.search(summary)):
+                continue
+            seen.add(url)
+            rows.append({"region": label, "level": row["level"], "category": row["category"],
+                         "title": public_text(row.get("title") or ""),
+                         "summary": " ".join(SENTENCE_BREAK.split(summary)[:2])})
+    rows.sort(key=lambda row: row["level"] != "P1")
+    picked = []
+    for row in rows:
+        if row["region"] not in {item["region"] for item in picked}:
+            picked.append(row)
+    picked += [row for row in rows if row not in picked]
+    return picked[:limit]
+
+
+OVERVIEW_LIST_RE = re.compile(r"(?m)^\s*(?:[-•*]|\d+[.)])\s")
+
+
+def _anchors(issue, threat):
+    """Words that show the overview mentions this issue: its subject, makers and CVE numbers."""
+    heading = BOLD_HEADING.match(threat or "")
+    subject = re.split(r"[\s(]", heading[1].strip(), maxsplit=1)[0] if heading else ""
+    # 제목 첫 낱말에 붙은 조사는 뗀다("Antino의" → "Antino"). 짧아진 낱말도 부분 일치로만 쓴다.
+    words = {re.sub(r"(?<=\w\w)(?:의|은|는|이|가|을|를|과|와|에서|에|도)$", "", part)
+             for part in re.split(r"[·/,]", subject) if len(part) >= 2}
+    return {word.casefold() for word in words | set(issue.get("cves") or ()) | _vendors(issue)}
+
+
+def overview_problem(overview, issues, threats, allowed_cves=()):
+    """Return why an AI overview is not a summary of the whole period ("" when it is)."""
+    text = re.sub(r"\s+", " ", overview or "").strip()
+    if not text:
+        return "총평이 비어 있습니다"
+    if OVERVIEW_LIST_RE.search(overview):
+        return "총평을 목록이 아닌 이어진 문장으로 쓰세요"
+    if not 2 <= len(SENTENCE_BREAK.split(text)) <= 4 or not 80 <= len(text) <= 480:
+        return "총평은 2~4문장, 480자 이내로 쓰세요"
+    if re.search(r"TOP\s*3|핵심 위협|총평", text, re.I):
+        return "총평에 섹션 이름을 쓰지 마세요"
+    if re.search(r"수집[^.\d]{0,8}[\d,]+\s*건|[\d,]+\s*건의?\s*(?:기사|수집|기록)", text):
+        return "총평에 수집 건수를 나열하지 마세요"
+    if set(CVE_RE.findall(text.upper())) - {value.upper() for value in allowed_cves}:
+        return "총평에 근거 자료에 없는 CVE가 있습니다"
+    for threat in threats:
+        heading = BOLD_HEADING.match(threat)
+        first = SENTENCE_BREAK.split(threat[heading.end() if heading else 0:].strip(), maxsplit=1)[0]
+        if len(first) > 30 and first in text:
+            return "총평에 핵심 위협 문장을 그대로 옮기지 마세요"
+    folded = text.casefold()
+    covered = sum(any(word in folded for word in _anchors(issue, threat)) for issue, threat in zip(issues, threats))
+    if covered < min(2, len(issues)):
+        return "총평이 한 가지 위협만 다룹니다. 여러 핵심 위협과 국내외 사고를 함께 요약하세요"
+    return ""
 
 
 def bind_briefing(payload, issues, narrative):

@@ -138,3 +138,12 @@ def test_uncertainty_prevents_confirmation_even_when_final_model_confirms():
               "single_event": True, "new_or_escalating": True, "material_uncertainty": True,
               "problems": ["영향 버전 상충"], "recommendation": "confirm"}
     assert d.discover(EVENTS, model(review=review), now=NOW)["findings"][0]["verdict"] == "watch"
+
+
+def test_evidence_carries_a_readable_outlet_name():
+    """The daily report used to show feed keys such as theregister_security as link text."""
+    result = d.discover([news(1, "theregister_security"), news(2, "dailysecu"), news(3, "c"), news(4, "a")],
+                        model(), now=NOW, model="m")
+    labels = {item["source"]: item["source_label"] for item in result["findings"][0]["evidence"]}
+    assert labels["theregister_security"] == "The Register" and labels["dailysecu"] == "데일리시큐"
+    assert labels["c"] == "c"
