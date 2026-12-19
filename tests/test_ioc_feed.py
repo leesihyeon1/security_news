@@ -5,6 +5,7 @@ import pytest
 
 import ioc_feed
 import ioc_image_ocr
+import rss_collector
 
 
 NOW = datetime(2026, 12, 10, 10, tzinfo=timezone.utc)
@@ -46,6 +47,86 @@ def test_legacy_yara_bytes_are_removed_only_for_the_verified_source(value):
     rows = ioc_feed.build([], [insight, independent], previous=[previous], now=NOW)["items"]
     assert rows[0]["value"] == value
     assert [source["url"] for source in rows[0]["sources"]] == ["https://research.samplevendor.com/report?id=42"]
+
+
+def test_long_article_and_rss_keep_ioc_table_after_classification_cutoff(monkeypatch):
+    markup = ("<article><p>" + "Report. " * 3000 + "</p><h2>Indicators of Compromise</h2>"
+              "<table><tr><th>Type</th><th>Value</th></tr>"
+              "<tr><td>Domain</td><td>sample-node[.]net</td></tr>"
+              "<tr><td>IP</td><td>45[.]67[.]89[.]12</td></tr>"
+              "<tr><td>SHA256</td><td>" + HASH["value"] + "</td></tr></table>"
+              "<h2>References</h2><p>docs.other-site.net</p></article>")
+
+    class Response:
+        content = markup.encode()
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(rss_collector.requests, "get", lambda *a, **kw: Response())
+    for fetch in (True, False):
+        article = {"link": URL, "content_html": "" if fetch else markup}
+        body = rss_collector.resolve_body({"fetch_body": fetch}, article)
+        assert len(body) <= rss_collector.BODY_MAX_CHARS
+        assert HASH["value"] not in body
+        event = dict(article, url=URL, fetched_at=NOW.isoformat())
+        rows = ioc_feed.build([event], [], now=NOW)["items"]
+        assert {r["value"] for r in rows} == {"sample-node.net", "45.67.89.12", HASH["value"]}
+        assert all(r["status"] == "candidate" for r in rows)
+
+
+def test_korean_defanged_c2_and_list_boundaries():
+    rows = ioc_feed.article_iocs(
+        "봇넷 C2 서버는 hxxps[:]//sample-node[.]net/gate 입니다.\n"
+        "C2 주소는 sample-node[.]org입니다.\n"
+        "침해 지표\n45.67.89.13\n10.0.0.1\n참고 자료\ndocs.other-site.net", URL)
+    assert {r["value"] for r in rows} == {
+        "https://sample-node.net/gate", "sample-node.org", "45.67.89.13"}
+    assert next(r for r in rows if r["type"] == "url")["threat_types"] == ["botnet"]
+
+
+def test_alternate_list_spellings_deduplicate_without_promoting():
+    rows = ioc_feed.article_iocs(
+        "[IoCs]\nnode[dot]sample(.)net\nnode.sample.net\n"
+        "References\ndocs.other-site.net\nIOC (Indicators of Compromise)\n"
+        "Domain: test-node[.]net", URL)
+    assert sorted(row["value"] for row in rows) == ["node.sample.net", "test-node.net"]
+    assert all(row["role"] == "unknown" for row in rows)
+
+
+def test_html_line_breaks_keep_c2_labels_and_exclude_references():
+    article = {"link": URL, "summary_html": (
+        "<p>C2 server:<br>sample [.] net</p>"
+        "<h3>IOCs</h3><pre>research.samplevendor.com\n10.1.2.3\n"
+        "hxxps[:]//node[.]net/path?token=hidden\nother-node[.]net</pre>"
+        "<h3>References</h3><p>docs.other-site.net</p>")}
+    rss_collector.resolve_body({}, article)
+    assert {r["value"]: r["role"] for r in article["ioc_article"]} == {
+        "sample.net": "c2", "other-node.net": "unknown"}
+
+
+def test_dedicated_collectors_keep_tail_evidence_in_events(monkeypatch):
+    import asec_notifier
+    import common_utils
+    import send_boannews_daily
+    import send_kisa_daily
+
+    class Response:
+        text = ('<div id="news_content" class="entry-content s-prose"><p>' +
+                "Report. " * 11000 + '</p><h2>IOC</h2><ul><li>sample-node[.]net</li></ul></div>')
+        content = text.encode()
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(rss_collector.requests, "get", lambda *a, **kw: Response())
+    for fetch in (asec_notifier.fetch_post_body, send_boannews_daily.fetch_article_body,
+                  send_kisa_daily.get_article_content):
+        article = {}
+        fetch(URL, article)
+        event = common_utils.make_event("sample", "1", "Report", url=URL,
+                                        ioc_article=article["ioc_article"], triage={"matched_assets": []})
+        assert [row["value"] for row in event["ioc_article"]] == ["sample-node.net"]
 
 
 def test_korean_collection_day_and_same_day_evidence_merge():

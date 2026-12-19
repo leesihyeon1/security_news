@@ -66,7 +66,7 @@ def test_kisa_analyses_before_alerting_and_holds_a_failed_notice(tmp_path, monke
     monkeypatch.setattr(send_kisa_daily, "STATE_FILE", tmp_path / "kisa.json")
     monkeypatch.setattr(send_kisa_daily, "ARTICLE_FETCH_DELAY_SECONDS", 0)
     monkeypatch.setattr(send_kisa_daily, "fetch_kisa_items", lambda: [dict(notice)])
-    monkeypatch.setattr(send_kisa_daily, "get_article_content", lambda url: "CVE-2026-1234 본문 " * 20)
+    monkeypatch.setattr(send_kisa_daily, "get_article_content", lambda url, article=None: "CVE-2026-1234 본문 " * 20)
     monkeypatch.setattr(send_kisa_daily, "ai_summarize", lambda title, content: "AI 요약")
     monkeypatch.setattr(common_utils, "send_slack_webhook", lambda payload, url: slack.append(payload) or True)
     monkeypatch.setattr(common_utils, "ai_enrich_article", lambda title, body: next(replies))

@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup
 from datetime import datetime
 from pathlib import Path
 import common_utils
+import ioc_feed
 
 # Windows 콘솔(cp949)에서 특수문자 출력이 죽지 않도록 UTF-8로 강제
 for stream in (sys.stdout, sys.stderr):
@@ -122,7 +123,7 @@ def fetch_kisa_items():
         items.extend(fetch_feed(feed))
     return items
 
-def get_article_content(url):
+def get_article_content(url, article=None):
 
     try:
 
@@ -169,6 +170,8 @@ def get_article_content(url):
                         f"본문 추출 성공 ({len(text)} bytes)"
                     )
 
+                    if article is not None:
+                        article["ioc_article"] = ioc_feed.article_iocs(ioc_feed.ioc_body_text([content_div]), url)
                     return text[:6000]
 
         print("본문 영역 찾기 실패")
@@ -272,7 +275,7 @@ def analyze_items(items):
         if idx > 0:
             time.sleep(ARTICLE_FETCH_DELAY_SECONDS)
         print(f"본문 수집중: {item['title']}")
-        content = get_article_content(item["link"])
+        content = get_article_content(item["link"], item)
         item["content"] = content
         if content:
             # 본문에서 발견된 CVE를 병합 (이벤트 로그에 반영됨)
@@ -420,6 +423,7 @@ def main():
                 relevance=enrichment.get("relevance") or "",
                 confidence=enrichment.get("confidence") or "",
                 iocs=item.get("iocs"),
+                ioc_article=item.get("ioc_article"),
                 attack_techniques=item.get("attack_techniques"),
                 pirs=enrichment.get("pirs"),
                 published_at=item["published"],
