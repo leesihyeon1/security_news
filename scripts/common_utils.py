@@ -2224,7 +2224,7 @@ def make_event(source, item_id, title, url="", summary="", severity="", score=No
                recommended_actions=None, affected_versions=None, novelty="", category_reason="",
                analyst_review=None, affected_packages=None, image_url="", body_source="",
                classification_quality="", source_updated_at="", cvss_vector="", cwes=None,
-               product_scope=""):
+               product_scope="", ioc_article=None):
     """모든 수집 스크립트가 공유하는 통합 이벤트 스키마. 일간/주간 리포트의 입력이 됩니다.
 
     epss/exploitation_status는 명시하지 않으면 triage 결과에서 물려받는다.
@@ -2261,6 +2261,7 @@ def make_event(source, item_id, title, url="", summary="", severity="", score=No
         "attack_techniques": [t for t in (attack_techniques or []) if t],
         "pirs": [p for p in (pirs or []) if p],
         "iocs": [ioc for ioc in (iocs or []) if ioc],
+        **({"ioc_article": ioc_article} if ioc_article is not None else {}),
         "relevance": clean_text(relevance).lower(),
         "content_depth": clean_text(content_depth).lower(),
         "novelty": clean_text(novelty).lower(),

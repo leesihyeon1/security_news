@@ -5,6 +5,7 @@ from bs4 import BeautifulSoup
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import common_utils
+import ioc_feed
 
 # Windows 콘솔(cp949)에서 특수문자 출력이 죽지 않도록 UTF-8로 강제
 for stream in (sys.stdout, sys.stderr):
@@ -102,7 +103,7 @@ POST_BODY_MAX_CHARS = 20000
 IOC_TEXT_MAX_CHARS = 200000
 
 
-def fetch_post_body(url):
+def fetch_post_body(url, article=None):
     """블로그 글 페이지에서 본문 전체 텍스트를 추출. 실패 시 ""(피드 요약으로 대체).
 
     ASEC RSS는 짧은 발췌만 제공해 IOC 목록과 상세 분석이 누락되므로 페이지를 직접 수집한다.
@@ -126,6 +127,8 @@ def fetch_post_body(url):
     if container is None:
         print(f"[-] 본문 컨테이너를 찾지 못해 피드 요약으로 대체합니다: {url}")
         return ""
+    if article is not None:
+        article["ioc_article"] = ioc_feed.article_iocs(ioc_feed.ioc_body_text([container]), url)
     # 원문 전체를 돌려준다. 분류·긴급도용 본문은 호출하는 쪽에서 POST_BODY_MAX_CHARS로 자른다.
     return common_utils.clean_text(container.get_text(" ", strip=True))[:IOC_TEXT_MAX_CHARS]
 
@@ -216,7 +219,13 @@ def main():
         email_subject = f"[ASEC 인텔리전스 알림] {title}"
         email_body = f"📌 제목: {title}\n🔗 링크: {tracked_link}"
 
-        full_text = fetch_post_body(link) or item_content_text(post)
+        article = {}
+        full_text = fetch_post_body(link, article)
+        if not full_text:
+            full_text = item_content_text(post)
+            html = item_text(post, "encoded") or item_text(post, "description") or ""
+            evidence = ioc_feed.ioc_body_text([BeautifulSoup(html, "html.parser")])
+            article["ioc_article"] = ioc_feed.article_iocs(evidence, link)
         content_text = full_text[:POST_BODY_MAX_CHARS]
         published_at = parse_rss_datetime(item_text(post, "pubDate"))
 
@@ -275,6 +284,7 @@ def main():
                         relevance=enrichment.get("relevance") or "",
                         confidence=enrichment.get("confidence") or "",
                         iocs=iocs,
+                        ioc_article=article["ioc_article"],
                         attack_techniques=attack_techniques,
                         pirs=enrichment.get("pirs"),
                         published_at=published_at,
